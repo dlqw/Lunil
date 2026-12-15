@@ -8,6 +8,7 @@ using Lunil.Analysis;
 using Lunil.Core.Text;
 using Lunil.EmmyLua;
 using Lunil.Semantics.Binding;
+using Lunil.Syntax.Parsing;
 using Lunil.Workspace;
 
 namespace Lunil.LanguageServer;
@@ -17,78 +18,28 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
     /// <summary>Localizes user-facing strings; switching the locale applies at once.</summary>
     public ServerLocalization Localization { get; } = localization ?? new ServerLocalization();
 
+    private static IEnumerable<string> KeywordsFor(LanguageDocumentAnalysis analysis)
+    {
+        var features = LuaGrammarFeatureTable.Get(analysis.Compilation.LanguageVersion);
+        return Keywords.Where(keyword => keyword switch
+        {
+            "goto" => features.SupportsGotoAndLabels,
+            "global" => features.SupportsGlobalDeclarations,
+            _ => true,
+        });
+    }
+
     private static readonly ImmutableArray<string> Keywords =
     [
-        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto",
+        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto",
         "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
     ];
     private readonly ConcurrentDictionary<string, SemanticTokenState> _semanticTokens =
         new(StringComparer.Ordinal);
     /** Insertion-order keys used to bound the semantic token cache. */
-    private readonly ConcurrentQueue<string> _semanticTokenOrder = new();
+    private readonly ConcurrentQueue<(string Key, string ResultId)> _semanticTokenOrder = new();
+    private long _tokenSequence;
     private const int MaximumCachedSemanticTokens = 256;
-
-    public async Task<JsonNode?> CompletionAsync(JsonElement parameters, CancellationToken cancellationToken)
-    {
-        var context = await GetContextAsync(parameters, cancellationToken).ConfigureAwait(false);
-        if (context is null)
-        {
-            return new JsonArray();
-        }
-
-        var before = context.Analysis.Document.Text.AsSpan(0,
-            context.Analysis.Document.ToCharOffset(context.Position)).ToString();
-        var contextual = BuildContextualCompletion(context.Analysis, context.ByteOffset, before);
-        if (contextual.Handled)
-        {
-            return new JsonObject
-            {
-                ["isIncomplete"] = false,
-                ["items"] = new JsonArray(contextual.Items.Select(static item => (JsonNode)CompletionItem(
-                    item.Label, item.Kind, item.Detail, item.SortText)).ToArray()),
-            };
-        }
-
-        // Generic context: file-local symbols first, workspace exports next, keywords last.
-        var items = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
-        foreach (var symbol in context.Analysis.Compilation.SemanticModel.Symbols.Where(static symbol =>
-                     symbol.Kind != LuaSymbolKind.Environment))
-        {
-            var type = GetType(context.Analysis, symbol)?.DisplayName ?? symbol.Kind.ToString();
-            var isFunction = type.StartsWith("fun(", StringComparison.Ordinal);
-            items[symbol.Name] = CompletionItem(
-                symbol.Name,
-                isFunction ? 3 : 6,
-                type,
-                (isFunction ? "1" : "2") + symbol.Name);
-        }
-
-        var snapshot = workspace.GetSnapshot();
-        if (snapshot is not null)
-        {
-            foreach (var symbol in snapshot.ExportGraph.Symbols.Where(static symbol =>
-                         !symbol.Path.Contains('.', StringComparison.Ordinal)))
-            {
-                items.TryAdd(symbol.Name, CompletionItem(
-                    symbol.Name,
-                    symbol.Kind == LuaWorkspaceExportKind.Function ? 3 : 6,
-                    $"{symbol.ModuleName}.{symbol.Path}: {symbol.Type.DisplayName}",
-                    (symbol.Kind == LuaWorkspaceExportKind.Function ? "1" : "2") + symbol.Name));
-            }
-        }
-
-        foreach (var keyword in Keywords)
-        {
-            items.TryAdd(keyword, CompletionItem(keyword, 14, "Lua keyword", "3" + keyword));
-        }
-
-        return new JsonObject
-        {
-            ["isIncomplete"] = snapshot is null,
-            ["items"] = new JsonArray(items.Values.OrderBy(static item => item["sortText"]!.GetValue<string>(),
-                StringComparer.Ordinal).Select(static item => (JsonNode)item).ToArray()),
-        };
-    }
 
     public async Task<JsonNode?> HoverAsync(JsonElement parameters, CancellationToken cancellationToken)
     {
@@ -255,39 +206,6 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         },
         ["range"] = LanguageServerWorkspace.ToJson(range),
     };
-
-    public async Task<JsonNode?> SignatureHelpAsync(JsonElement parameters, CancellationToken cancellationToken)
-    {
-        var context = await GetContextAsync(parameters, cancellationToken).ConfigureAwait(false);
-        if (context is null)
-        {
-            return null;
-        }
-
-        var before = context.Analysis.Document.Text.AsSpan(0,
-            context.Analysis.Document.ToCharOffset(context.Position));
-        var match = SignatureTargetRegex().Match(before.ToString());
-        if (!match.Success)
-        {
-            return null;
-        }
-
-        var name = match.Groups["name"].Value;
-        var symbol = context.Analysis.Compilation.SemanticModel.Symbols.LastOrDefault(symbol =>
-            string.Equals(symbol.Name, name, StringComparison.Ordinal));
-        var label = symbol is null ? $"{name}(...)" : GetType(context.Analysis, symbol)?.DisplayName ?? $"{name}(...)";
-        var activeParameter = match.Groups["args"].Value.Count(static character => character == ',');
-        return new JsonObject
-        {
-            ["signatures"] = new JsonArray(new JsonObject
-            {
-                ["label"] = label,
-                ["documentation"] = Localization.SignatureHelpDocumentation,
-            }),
-            ["activeSignature"] = 0,
-            ["activeParameter"] = activeParameter,
-        };
-    }
 
     public async Task<JsonNode?> DefinitionAsync(
         JsonElement parameters,
@@ -537,7 +455,8 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         LanguageDocumentAnalysis analysis,
         LuaCodeReference member)
     {
-        if (member.ReceiverSpan is not { Length: > 0 } receiver)
+        if (ResolveReceiverSymbol(analysis, member) is { Kind: not (LuaSymbolKind.Environment or LuaSymbolKind.Global) } ||
+            member.ReceiverSpan is not { Length: > 0 } receiver)
         {
             return null;
         }
@@ -572,10 +491,9 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
     private string MemberLink(string module, string name, string signature)
     {
         var uri = workspace.GetUri(module);
-        var symbol = workspace.GetSnapshot()?.ExportGraph.Symbols.FirstOrDefault(candidate =>
-            !candidate.IsExternal &&
-            string.Equals(candidate.ModuleName, module, StringComparison.Ordinal) &&
-            candidate.Path == name);
+        var symbol = workspace.GetSnapshot() is { } snapshot
+            ? Exports(snapshot).InModule(module).FirstOrDefault(candidate => candidate.Path == name)
+            : null;
         if (uri is null || !workspace.TryGetDocument(uri, out var document) || symbol is null)
         {
             return "`" + name + signature + "`";
@@ -746,9 +664,8 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         var shownSignatures = new StringBuilder();
         foreach (var (groupClass, groupModule, inherited) in CollectChainClasses(declarations, className, module, runtimeBases))
         {
-            var members = snapshot.ExportGraph.Symbols
-                .Where(symbol => !symbol.IsExternal &&
-                    string.Equals(symbol.ModuleName, groupModule, StringComparison.Ordinal) &&
+            var members = Exports(snapshot).InModule(groupModule)
+                .Where(symbol =>
                     symbol.Path.Length > 0 &&
                     symbol.Path != "*" &&
                     !symbol.Path.Contains('.', StringComparison.Ordinal))
@@ -1239,10 +1156,8 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
     private LuaWorkspaceExportSymbol? FindModuleRootExport(string moduleName)
     {
         var snapshot = workspace.GetSnapshot();
-        return snapshot?.ExportGraph.Symbols.FirstOrDefault(symbol =>
-            !symbol.IsExternal &&
-            string.Equals(symbol.ModuleName, moduleName, StringComparison.Ordinal) &&
-            symbol.Path.Length == 0);
+        return snapshot is null ? null :
+            Exports(snapshot).InModule(moduleName).FirstOrDefault(static symbol => symbol.Path.Length == 0);
     }
 
     public async Task<JsonNode?> ReferencesAsync(JsonElement parameters, CancellationToken cancellationToken)
@@ -1443,7 +1358,7 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         if (context is null || symbol is null ||
             symbol.Kind == LuaSymbolKind.Environment && !isGlobalReference ||
             symbol.IsReadOnly ||
-            isGlobalReference && workspace.GetSnapshot() is null)
+            isGlobalReference && workspace.GetCurrentSnapshot() is null)
         {
             return null;
         }
@@ -1459,12 +1374,12 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
     public async Task<JsonNode?> RenameAsync(JsonElement parameters, CancellationToken cancellationToken)
     {
         var newName = parameters.GetProperty("newName").GetString() ?? string.Empty;
-        if (!IdentifierRegex().IsMatch(newName) || Keywords.Contains(newName))
+        var context = await GetContextAsync(parameters, cancellationToken).ConfigureAwait(false);
+        if (!IdentifierRegex().IsMatch(newName) || context is not null && KeywordsFor(context.Analysis).Contains(newName))
         {
             throw new JsonRpcException(-32602, "The new name is not a valid non-keyword Lua identifier.");
         }
 
-        var context = await GetContextAsync(parameters, cancellationToken).ConfigureAwait(false);
         var reference = context is null ? null : FindReference(context.Analysis, context.ByteOffset);
         var symbol = reference?.Symbol ??
             (context is null ? null : FindDeclaredSymbolAt(context.Analysis, context.ByteOffset));
@@ -1484,14 +1399,9 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             throw new JsonRpcException(-32803, $"Rename would collide with '{newName}' in the same function.");
         }
 
-        if (reference?.ResolutionKind == LuaNameResolutionKind.Global && workspace.GetSnapshot() is null)
-        {
-            throw new JsonRpcException(-32803, "Workspace indexing is not complete; a global rename would be partial.");
-        }
-
-        var locations = reference is null
-            ? GetSymbolReferenceLocations(context.Analysis, symbol, includeDeclaration: true)
-            : GetReferenceLocations(context.Analysis, reference, includeDeclaration: true);
+        var locations = isGlobalReference
+            ? GetGlobalRenameLocations(reference!, newName, cancellationToken)
+            : GetSymbolReferenceLocations(context.Analysis, symbol, includeDeclaration: true);
         var changes = new JsonObject();
         foreach (var group in locations.GroupBy(location => location["uri"]!.GetValue<string>(), StringComparer.Ordinal))
         {
@@ -1565,7 +1475,7 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         return new JsonArray(builder.ToArray());
     }
 
-    public JsonNode WorkspaceSymbols(string query)
+    public JsonNode WorkspaceSymbols(string query, int limit = int.MaxValue, CancellationToken cancellationToken = default)
     {
         var result = new JsonArray();
         var snapshot = workspace.GetSnapshot();
@@ -1574,9 +1484,9 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             return result;
         }
 
-        foreach (var symbol in snapshot.ExportGraph.Symbols.Where(symbol =>
-                     symbol.Name.Contains(query, StringComparison.OrdinalIgnoreCase) && !symbol.IsExternal))
+        foreach (var symbol in Exports(snapshot).Search(query, limit, cancellationToken))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var uri = workspace.GetUri(symbol.ModuleName);
             if (uri is null)
             {
@@ -1737,8 +1647,7 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             return null;
         }
 
-        var root = snapshot.ExportGraph.Symbols.FirstOrDefault(symbol =>
-            !symbol.IsExternal && symbol.ModuleName == moduleName && symbol.Path.Length == 0);
+        var root = Exports(snapshot).InModule(moduleName).FirstOrDefault(static symbol => symbol.Path.Length == 0);
         return Location(uri, document.ToRange(root?.DefinitionSpan ?? default));
     }
 
@@ -1796,14 +1705,17 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             return new JsonObject { ["data"] = new JsonArray() };
         }
 
-        var data = BuildSemanticTokens(context.Analysis);
-        // The document version identifies the analyzed content, so it doubles as the
-        // result identity; a content hash would re-cost a full pass over every request.
-        var resultId = "v" + context.Analysis.Document.Version.ToString(
-            System.Globalization.CultureInfo.InvariantCulture);
         var key = context.Analysis.Document.Uri.AbsoluteUri;
         var previousId = parameters.TryGetProperty("previousResultId", out var previous) ? previous.GetString() : null;
         var cached = _semanticTokens.TryGetValue(key, out var old) ? old : null;
+        var snapshot = workspace.GetSnapshot();
+        var sameAnalysis = cached is not null && cached.Analysis.TryGetTarget(out var prior) &&
+            ReferenceEquals(context.Analysis, prior) && (cached.Snapshot is null ? snapshot is null :
+                cached.Snapshot.TryGetTarget(out var previousSnapshot) && ReferenceEquals(snapshot, previousSnapshot));
+        var data = sameAnalysis ? cached!.Data : BuildSemanticTokens(context.Analysis);
+        cancellationToken.ThrowIfCancellationRequested();
+        var resultId = sameAnalysis ? cached!.ResultId : Interlocked.Increment(ref _tokenSequence)
+            .ToString(System.Globalization.CultureInfo.InvariantCulture);
         JsonNode result;
         if (delta && cached is not null && cached.ResultId == previousId)
         {
@@ -1818,14 +1730,30 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
                 };
             }
 
+            // Keep edits aligned to complete five-integer token records. Unchanged
+            // suffixes remain valid because LSP encodes positions relative to the prior token.
+            var prefix = 0;
+            var common = Math.Min(cached.Data.Length, data.Length);
+            while (prefix < common && data.AsSpan(prefix, 5).SequenceEqual(cached.Data.AsSpan(prefix, 5)))
+            {
+                prefix += 5;
+            }
+
+            var suffix = 0;
+            while (suffix < common - prefix &&
+                data.AsSpan(data.Length - suffix - 5, 5).SequenceEqual(cached.Data.AsSpan(cached.Data.Length - suffix - 5, 5)))
+            {
+                suffix += 5;
+            }
+
             result = new JsonObject
             {
                 ["resultId"] = resultId,
                 ["edits"] = new JsonArray(new JsonObject
                 {
-                    ["start"] = 0,
-                    ["deleteCount"] = cached.Data.Length,
-                    ["data"] = new JsonArray(data.Select(static value => (JsonNode?)value).ToArray()),
+                    ["start"] = prefix,
+                    ["deleteCount"] = cached.Data.Length - prefix - suffix,
+                    ["data"] = JsonSerializer.SerializeToNode(data.AsSpan(prefix, data.Length - prefix - suffix).ToArray()),
                 }),
             };
         }
@@ -1834,24 +1762,29 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             result = new JsonObject
             {
                 ["resultId"] = resultId,
-                ["data"] = new JsonArray(data.Select(static value => (JsonNode?)value).ToArray()),
+                ["data"] = JsonSerializer.SerializeToNode(data),
             };
         }
 
-        StoreSemanticTokens(key, new SemanticTokenState(resultId, data));
+        if (!sameAnalysis)
+        {
+            StoreSemanticTokens(key, new SemanticTokenState(resultId, data, new(context.Analysis),
+                snapshot is null ? null : new(snapshot)));
+        }
         return result;
     }
 
     private void StoreSemanticTokens(string key, SemanticTokenState state)
     {
         _semanticTokens[key] = state;
-        _semanticTokenOrder.Enqueue(key);
+        _semanticTokenOrder.Enqueue((key, state.ResultId));
         while (_semanticTokenOrder.Count > MaximumCachedSemanticTokens &&
                _semanticTokenOrder.TryDequeue(out var oldest))
         {
-            // A racing store may have replaced the entry; removing the fresh state only
-            // costs the client a full resend, never correctness.
-            _semanticTokens.TryRemove(oldest, out _);
+            if (_semanticTokens.TryGetValue(oldest.Key, out var entry) && entry.ResultId == oldest.ResultId)
+            {
+                _semanticTokens.TryRemove(new KeyValuePair<string, SemanticTokenState>(oldest.Key, entry));
+            }
         }
     }
 
@@ -1866,76 +1799,22 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             return new JsonArray();
         }
 
+        var document = context.Analysis.Document;
+        var range = parameters.TryGetProperty("range", out var element) ? ParseRange(element) : (LspRange?)null;
+        var start = range is null ? 0 : document.ToByteOffset(range.Value.Start);
+        var end = range is null ? int.MaxValue : document.ToByteOffset(range.Value.End);
         return new JsonArray(context.Analysis.Compilation.Analysis.Symbols
+            .Where(info => info.Symbol.DeclaringSpan.End >= start && info.Symbol.DeclaringSpan.End < end)
             .Where(static info => info.Symbol.Kind is LuaSymbolKind.Local or LuaSymbolKind.Parameter &&
                 info.InferredType.Kind is not LuaTypeKind.Any and not LuaTypeKind.Unknown)
             .Select(info => (JsonNode)new JsonObject
             {
                 ["position"] = Position(context.Analysis.Document.ToPosition(
                     NormalizeDeclaringSpan(info.Symbol, context.Analysis.Document).End)),
-                ["label"] = ": " + info.InferredType.DisplayName,
+                ["label"] = ": " + DisplayType(info.InferredType),
                 ["kind"] = 1,
                 ["paddingLeft"] = true,
             }).ToArray());
-    }
-
-    public JsonNode FoldingRanges(Uri uri)
-    {
-        if (!workspace.TryGetDocument(uri, out var document))
-        {
-            return new JsonArray();
-        }
-
-        var lines = document.Text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
-        var stack = new Stack<int>();
-        var result = new JsonArray();
-        for (var line = 0; line < lines.Length; line++)
-        {
-            var value = lines[line].TrimStart();
-            if (Regex.IsMatch(value, @"\b(function|then|do|repeat)\b"))
-            {
-                stack.Push(line);
-            }
-
-            if ((Regex.IsMatch(value, @"^(end|until)\b")) && stack.TryPop(out var start) && line > start)
-            {
-                result.Add(new JsonObject { ["startLine"] = start, ["endLine"] = line, ["kind"] = "region" });
-            }
-        }
-
-        return result;
-    }
-
-    public JsonNode SelectionRanges(JsonElement parameters)
-    {
-        var uri = GetUri(parameters);
-        if (!workspace.TryGetDocument(uri, out var document) ||
-            !parameters.TryGetProperty("positions", out var positions))
-        {
-            return new JsonArray();
-        }
-
-        var result = new JsonArray();
-        foreach (var positionElement in positions.EnumerateArray())
-        {
-            var position = GetPosition(positionElement);
-            var offset = document.ToCharOffset(position);
-            var start = offset;
-            var end = offset;
-            while (start > 0 && IsIdentifierCharacter(document.Text[start - 1])) start--;
-            while (end < document.Text.Length && IsIdentifierCharacter(document.Text[end])) end++;
-            var word = new LspRange(document.ToPosition(Encoding.UTF8.GetByteCount(document.Text.AsSpan(0, start))),
-                document.ToPosition(Encoding.UTF8.GetByteCount(document.Text.AsSpan(0, end))));
-            var line = new LspRange(new LspPosition(position.Line, 0),
-                new LspPosition(position.Line, int.MaxValue));
-            result.Add(new JsonObject
-            {
-                ["range"] = LanguageServerWorkspace.ToJson(word),
-                ["parent"] = new JsonObject { ["range"] = LanguageServerWorkspace.ToJson(line) },
-            });
-        }
-
-        return result;
     }
 
     public JsonNode CodeActions(JsonElement parameters)
@@ -1949,15 +1828,44 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         }
 
         var result = new JsonArray();
+        if (context.TryGetProperty("only", out var only) &&
+            !only.EnumerateArray().Any(static kind => kind.GetString() == "quickfix"))
+        {
+            return result;
+        }
+
+        var seen = new HashSet<(string Code, int Line)>();
         foreach (var diagnostic in diagnostics.EnumerateArray())
         {
             var code = diagnostic.TryGetProperty("code", out var codeElement) ? codeElement.ToString() : null;
-            if (string.IsNullOrWhiteSpace(code)) continue;
+            if (!diagnostic.TryGetProperty("source", out var source) || source.GetString() != "lunil" ||
+                code is not { Length: 7 } || !code.StartsWith("LUA", StringComparison.Ordinal) ||
+                code.AsSpan(3).ContainsAnyExceptInRange('0', '9') ||
+                !diagnostic.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
+                !data.TryGetProperty("phase", out var phase) || phase.GetString() is not ("Analysis" or "Annotation"))
+            {
+                continue;
+            }
+
             var range = ParseRange(diagnostic.GetProperty("range"));
+            if (!seen.Add((code, range.Start.Line)))
+            {
+                continue;
+            }
+
+            var start = document.ToCharOffset(new LspPosition(range.Start.Line, 0));
+            var end = start;
+            while (end < document.Text.Length && document.Text[end] is ' ' or '\t')
+            {
+                end++;
+            }
+
+            var indent = document.Text[start..end];
+            var newline = document.Text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
             var insertion = new LspRange(new LspPosition(range.Start.Line, 0), new LspPosition(range.Start.Line, 0));
             result.Add(new JsonObject
             {
-                ["title"] = $"Suppress {code} on the next line",
+                ["title"] = Localization.SuppressLine(code),
                 ["kind"] = "quickfix",
                 ["diagnostics"] = new JsonArray(JsonNode.Parse(diagnostic.GetRawText())),
                 ["edit"] = new JsonObject
@@ -1967,7 +1875,7 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
                         [uri.AbsoluteUri] = new JsonArray(new JsonObject
                         {
                             ["range"] = LanguageServerWorkspace.ToJson(insertion),
-                            ["newText"] = $"---@diagnostic disable-next-line: {code}\n",
+                            ["newText"] = $"{indent}---@diagnostic disable-next-line: {code}{newline}",
                         }),
                     },
                 },
@@ -2024,35 +1932,38 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         return result;
     }
 
-    private ImmutableArray<JsonObject> GetReferenceLocations(
-        LanguageDocumentAnalysis analysis,
-        LuaNameReference reference,
-        bool includeDeclaration)
+    private ImmutableArray<JsonObject> GetGlobalRenameLocations(
+        LuaNameReference reference, string newName, CancellationToken cancellationToken)
     {
-        if (reference.ResolutionKind == LuaNameResolutionKind.Global && workspace.GetSnapshot() is { } snapshot)
+        var snapshot = workspace.GetCurrentSnapshot() ??
+            throw new JsonRpcException(-32803, "Wait for indexing to finish before renaming a global.");
+        if (newName != reference.Name &&
+            (snapshot.FindGlobalReferences(newName).Any() || workspace.TryGetKnownGlobalType(newName, out _)))
         {
-            // Globals fold into the implicit _ENV symbol, so the workspace index
-            // addresses them by name rather than by symbol key.
-            var builder = ImmutableArray.CreateBuilder<JsonObject>();
-            foreach (var item in snapshot.FindGlobalReferences(reference.Name))
-            {
-                var uri = workspace.GetUri(item.Module.Name);
-                if (uri is not null && workspace.TryGetDocument(uri, out var document))
-                {
-                    builder.Add(Location(uri, document.ToRange(item.Span)));
-                }
-            }
-
-            if (includeDeclaration)
-            {
-                builder.Add(Location(analysis.Document.Uri, analysis.Document.ToRange(
-                    NormalizeDeclaringSpan(reference.Symbol, analysis.Document))));
-            }
-
-            return DeduplicateLocations(builder).ToImmutableArray();
+            throw new JsonRpcException(-32803, $"A global named '{newName}' already exists.");
         }
 
-        return GetSymbolReferenceLocations(analysis, reference.Symbol, includeDeclaration);
+        // The synthetic _ENV declaration is not a spelling of this global.
+        var builder = ImmutableArray.CreateBuilder<JsonObject>();
+        foreach (var item in snapshot.FindGlobalReferences(reference.Name))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var uri = workspace.GetUri(item.Module.Name);
+            if (uri is null || !workspace.TryGetDocument(uri, out var document) ||
+                item.Span.End > document.Utf8.Length || Slice(document, item.Span) != reference.Name)
+            {
+                throw new JsonRpcException(-32801, "The workspace changed. Refresh the index and retry the rename.");
+            }
+
+            builder.Add(Location(uri, document.ToRange(item.Span)));
+        }
+
+        if (builder.Count == 0 || !ReferenceEquals(snapshot, workspace.GetCurrentSnapshot()))
+        {
+            throw new JsonRpcException(-32801, "The workspace changed during rename. Please retry.");
+        }
+
+        return DeduplicateLocations(builder).ToImmutableArray();
     }
 
     /// <summary>Same-file references of a symbol plus its declaration.</summary>
@@ -2245,7 +2156,7 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         {
             // Duplicate positions (a declaration token and a same-span reference)
             // would produce overlapping highlights; the declaration wins.
-            if (token.Line == previousLine && token.Character == previousCharacter)
+            if (builder.Count > 0 && token.Line == previousLine && token.Character == previousCharacter)
             {
                 continue;
             }
@@ -2726,8 +2637,7 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
     }
 
     private static LuaNameReference? FindReference(LanguageDocumentAnalysis analysis, int offset) =>
-        analysis.Compilation.SemanticModel.References.Where(reference => Contains(reference.Span, offset))
-            .OrderBy(static reference => reference.Span.Length).FirstOrDefault();
+        ServiceCaches.Get(analysis).ReferenceAt(offset);
 
     private static LuaType? GetType(LanguageDocumentAnalysis analysis, LuaSymbol symbol) =>
         ServiceCaches.Get(analysis).SymbolTypes.TryGetValue(symbol.Id, out var type)
@@ -2803,8 +2713,6 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         GetPosition(element.GetProperty("start")),
         GetPosition(element.GetProperty("end")));
 
-    private static bool IsIdentifierCharacter(char character) => character == '_' || char.IsLetterOrDigit(character);
-
     private static string? GetContainingFunctionKey(
         LuaWorkspaceCompactSnapshot snapshot,
         LuaWorkspaceModuleCallBinding call)
@@ -2823,9 +2731,6 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         ["data"] = key,
     };
 
-    [GeneratedRegex(@"(?<name>[A-Za-z_][A-Za-z0-9_\.:]*)\s*\((?<args>[^()]*)$")]
-    private static partial Regex SignatureTargetRegex();
-
     [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]*$")]
     private static partial Regex IdentifierRegex();
 
@@ -2834,5 +2739,6 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         LspPosition Position,
         int ByteOffset);
 
-    private sealed record SemanticTokenState(string ResultId, ImmutableArray<int> Data);
+    private sealed record SemanticTokenState(string ResultId, ImmutableArray<int> Data,
+        WeakReference<LanguageDocumentAnalysis> Analysis, WeakReference<LuaWorkspaceCompactSnapshot>? Snapshot);
 }

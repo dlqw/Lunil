@@ -18,6 +18,7 @@ public sealed class LuaWorkspace : IDisposable
 {
     private readonly LuaFrontEndSession _frontEnd;
     private readonly ILuaModuleResolver? _resolver;
+    private WeakReference<LuaWorkspaceCompactSnapshot>? _previousCompact;
     private readonly WorkspaceDiskCache? _diskCache;
     private readonly AsyncLocal<bool> _analysisOnly = new();
     private readonly AsyncLocal<LuaWorkspaceCompactSnapshot.StreamingBuilder?> _compactBuilder = new();
@@ -116,10 +117,6 @@ public sealed class LuaWorkspace : IDisposable
         try
         {
             _ = await AnalyzeAsync(roots, externallyProvidedModules, cancellationToken).ConfigureAwait(false);
-            // Reusable projections of this build back the next one's fast path.
-            _lastContributions = builder.Snapshot?.Contributions ??
-                ImmutableDictionary<string, LuaWorkspaceCompactSnapshot.ModuleContribution>.Empty
-                    .WithComparers(StringComparer.Ordinal);
             return builder.Snapshot ??
                 throw new InvalidOperationException("Compact workspace construction did not complete.");
         }
@@ -180,6 +177,12 @@ public sealed class LuaWorkspace : IDisposable
                 Options.MaximumPendingWorkItems);
             var compactBuilder = _compactBuilder.Value;
             var compactMode = compactBuilder is not null;
+            if (compactBuilder is not null && _previousCompact is not null &&
+                _previousCompact.TryGetTarget(out var previousSnapshot) &&
+                ReferenceEquals(previousSnapshot.Contributions, _lastContributions))
+            {
+                compactBuilder.Previous = previousSnapshot;
+            }
             var diagnostics = new List<LuaWorkspaceDiagnostic>();
             var documents = new Dictionary<string, LuaWorkspaceDocument>(StringComparer.Ordinal);
             var sourceOwners = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -431,6 +434,7 @@ public sealed class LuaWorkspace : IDisposable
                     // All modules in a chunk see the same global snapshot; one
                     // fingerprint covers the chunk and keeps the cache key sound.
                     var globalsFingerprint = HashWorkspaceGlobals(workspaceGlobals);
+                    var chunkGlobals = workspaceGlobals.ToImmutableDictionary(StringComparer.Ordinal);
                     var chunkResults = await RunComponentBoundedAsync(
                         chunk,
                         componentId => AnalyzeComponentAsync(
@@ -440,7 +444,7 @@ public sealed class LuaWorkspace : IDisposable
                             exportSnapshot,
                             operation,
                             cancellationToken,
-                            workspaceGlobals.ToImmutableDictionary(StringComparer.Ordinal),
+                            chunkGlobals,
                             globalsFingerprint),
                         operation,
                         cancellationToken).ConfigureAwait(false);
@@ -605,12 +609,20 @@ public sealed class LuaWorkspace : IDisposable
             };
             if (compactMode)
             {
-                compactBuilder!.Build(
+                var snapshot = compactBuilder!.Build(
                     graph,
                     filteredDiagnostics,
                     metrics,
                     (completed, total) => ReportProgress(
                         LuaWorkspaceProgressPhase.Indexing, completed, total));
+                // Publish while the operation is still serialized. A later round
+                // must never observe another round's half-published projections.
+                lock (_cacheLock)
+                {
+                    _lastContributions = snapshot.Contributions;
+                    _previousCompact = new(snapshot);
+                }
+
                 ReportProgress(LuaWorkspaceProgressPhase.Completed, currentKeys.Count, currentKeys.Count);
                 return new LuaWorkspaceResult(graph, [], filteredDiagnostics, metrics);
             }
@@ -663,6 +675,7 @@ public sealed class LuaWorkspace : IDisposable
                 _previousModuleKeys.Clear();
                 _previousSummaries.Clear();
                 _discoverySummaries.Clear();
+                _previousCompact = null;
                 _lastContributions = ImmutableDictionary<string, LuaWorkspaceCompactSnapshot.ModuleContribution>.Empty
                     .WithComparers(StringComparer.Ordinal);
             }

@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
@@ -50,8 +51,12 @@ async function verifyChecksumOnce(directory: string, executableName: string): Pr
     throw new Error(`Bundled server checksum manifest has no entry for ${executableName}: ${manifestPath}`);
   }
 
-  const executable = await fs.readFile(path.join(directory, executableName));
-  const actual = crypto.createHash('sha256').update(executable).digest('hex');
+  // Hash self-contained .NET executables without retaining the full binary in the extension host.
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of createReadStream(path.join(directory, executableName))) {
+    hash.update(chunk);
+  }
+  const actual = hash.digest('hex');
   if (actual.toLowerCase() !== entry[0].toLowerCase()) {
     throw new Error(`Bundled Lunil server checksum mismatch for ${executableName}.`);
   }

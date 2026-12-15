@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Nodes;
 using Lunil.Analysis;
 using Lunil.Compiler;
+using Lunil.Core;
 using Lunil.Core.Diagnostics;
 using Lunil.EmmyLua;
 using Lunil.Semantics.Binding;
@@ -59,17 +60,43 @@ internal sealed class LanguageServerWorkspace : IDisposable
     private const int CorpusProgressInterval = 64;
     private static BuiltinLibrary Builtin => BuiltinLibrary.Value;
     private readonly object _gate = new();
-    private readonly LuaFrontEndSession _frontEnd = new(new LuaCompilerOptions
+
+    private static readonly LuaCompilerOptions FileCompilerOptions = LuaCompilerOptions.Default with
     {
         // Single-document analysis (open files outside an indexed workspace) uses the
         // same unified reference projection as workspace modules so member navigation,
         // semantic tokens, and completion behave identically in both paths.
         Binder = LuaBinderOptions.Default with { CollectCodeReferences = true },
-    });
+    };
+
+    private LuaFrontEndSession _frontEnd = new(FileCompilerOptions);
+
+    internal void ConfigureLanguageVersion(LuaLanguageVersion version)
+    {
+        lock (_gate)
+        {
+            if (_frontEnd.Options.LanguageVersion == version)
+            {
+                return;
+            }
+
+            _frontEnd = new LuaFrontEndSession(FileCompilerOptions with { LanguageVersion = version });
+            var previous = _workspace;
+            _workspace = CreateWorkspace(_hostContract);
+            previous.Dispose();
+            _libraryGlobalsCache.Clear();
+            ClearAnalyses();
+            InvalidateIndexNoLock();
+        }
+
+        ScheduleIndex("language-version");
+    }
+
     private readonly Dictionary<string, LspTextDocument> _documents = new(StringComparer.Ordinal);
     private readonly Dictionary<string, LanguageDocumentAnalysis> _analyses = new(StringComparer.Ordinal);
     /** Recency order bounding <see cref="_analyses"/>; least-recently-used non-open entries evict first. */
     private readonly LinkedList<string> _analysisOrder = new();
+    private readonly Dictionary<string, LinkedListNode<string>> _analysisNodes = new(StringComparer.Ordinal);
     private long _cachedAnalysisBytes;
 
     /// <summary>Byte budget for cached document analyses; open documents are pinned
@@ -100,7 +127,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
     /// empty working set, completes against a corpus-sized ledger, and stores a garbage
     /// snapshot (kilobytes instead of hundreds of megabytes).
     /// </summary>
-    private readonly TaskCompletionSource _initialScanCompletion =
+    private TaskCompletionSource _initialScanCompletion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>
@@ -207,6 +234,19 @@ internal sealed class LanguageServerWorkspace : IDisposable
         ImmutableHashSet<string>.Empty.WithComparer(StringComparer.Ordinal);
     private LuaWorkspaceCompactSnapshot? _snapshot;
 
+    // Derived lookups may otherwise each pin a different, superseded corpus until
+    // the next navigation request happens to need that particular lookup.
+    private void ReplaceSnapshotNoLock(LuaWorkspaceCompactSnapshot? snapshot)
+    {
+        _snapshot = snapshot;
+        _uriBySnapshotModuleSource = null;
+        _uriBySnapshotModule = null;
+        _externalClassMembersSnapshot = null;
+        _externalClassMembers = null;
+        _moduleTypesSnapshot = null;
+        _moduleTypes = null;
+    }
+
     /// <summary>
     /// True while <see cref="_snapshot"/> came from disk rather than a completed round:
     /// corpus-level invalidations (folder merges, opens of not-yet-loaded documents)
@@ -239,7 +279,18 @@ internal sealed class LanguageServerWorkspace : IDisposable
     private string? _externalClassMemberSignature;
     private int _environmentGeneration;
     private int _generation;
+    private int _snapshotGeneration = -1;
     private int _declarationsGeneration;
+    private readonly Dictionary<(LspTextDocument Document, int Generation), Task<LanguageDocumentAnalysis?>> _runningAnalyses = [];
+    private readonly Dictionary<string, CancellationTokenSource> _pendingChanges = new(StringComparer.Ordinal);
+    private string? _hostContractSource;
+    private ImmutableDictionary<string, LuaType> _hostGlobals = ImmutableDictionary<string, LuaType>.Empty;
+    internal string? HostStub => _hostContract?.ToLuaStub();
+    internal ImmutableArray<string> RequireSearchPaths => _requireSearchPaths;
+    internal IEnumerable<string> TypeNames => _externalTypeDeclarations.Keys;
+
+    internal IEnumerable<KeyValuePair<string, LuaType>> KnownGlobals =>
+        _hostGlobals.Concat(_libraryGlobals).Concat(Builtin.Globals);
     private readonly SemaphoreSlim _analysisConcurrency = new(8, 8);
     private readonly TaskCompletionSource<bool> _declarationsReady =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -248,7 +299,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
     // WatchedFileChanged (the JSON-RPC read loop) touches the field itself.
     private Task _watchedFileWork = Task.CompletedTask;
     // Tail of the debounced reindex chain; lets tests wait for the scheduled rebuild
-    // instead of guessing a delay. Assignments use Interlocked.Exchange.
+    // instead of guessing a delay. Publication is synchronized with cancellation.
     private Task _latestIndexSettleTask = Task.CompletedTask;
     private bool _disposed;
 
@@ -297,7 +348,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
     public LanguageServerWorkspace()
     {
-        _ = _compilerWarmup.Value;
+        _ = Task.Run(() => _compilerWarmup.Value);
         _workspace = CreateWorkspace(hostContract: null);
     }
 
@@ -351,6 +402,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
     public void Initialize(IEnumerable<Uri> folders)
     {
+        var scan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var normalized = folders.Where(static uri => uri.IsFile)
             .Select(static uri => new Uri(Path.GetFullPath(ToLocalPath(uri)) + Path.DirectorySeparatorChar))
             .Distinct()
@@ -358,16 +410,24 @@ internal sealed class LanguageServerWorkspace : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
+            _initialScanCompletion.TrySetResult();
+            _initialScanCompletion = scan;
             _folders = normalized;
+            _excludedFiles.Clear();
             foreach (var key in _documents.Where(pair => !pair.Value.IsOpen &&
-                         !normalized.Any(folder => IsUnderRoot(ToLocalPath(pair.Value.Uri), ToLocalPath(folder))))
+                         !normalized.Any(folder => IsUnderRoot(ToLocalPath(pair.Value.Uri), ToLocalPath(folder))) &&
+                         !IsUnderAnyRoot(ToLocalPath(pair.Value.Uri), _libraryFolders))
                      .Select(static pair => pair.Key).ToArray())
             {
                 _documents.Remove(key);
+                _indexStatus.Remove(key);
+                _indexErrors.Remove(key);
+                _perDocumentDeclarations.Remove(key);
                 RemoveAnalysis(key);
                 DocumentRemoved?.Invoke(new Uri(key, UriKind.Absolute));
             }
 
+            RebuildExternalTypeDeclarationsNoLock();
             _documentSetGeneration++;
             InvalidateIndexNoLock();
         }
@@ -379,8 +439,9 @@ internal sealed class LanguageServerWorkspace : IDisposable
         // sessions (single-file) still get a round so configuration changes apply.
         if (normalized.IsEmpty)
         {
-            _initialScanCompletion.TrySetResult();
+            scan.TrySetResult();
             ScheduleIndex("initialize (no folders)");
+            return;
         }
 
         _ = Task.Run(() =>
@@ -396,7 +457,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
             }
             finally
             {
-                _initialScanCompletion.TrySetResult();
+                scan.TrySetResult();
             }
         });
     }
@@ -409,22 +470,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
     public void RemoveFolder(Uri folder)
     {
         var root = Path.GetFullPath(ToLocalPath(folder));
-        lock (_gate)
-        {
-            _folders = [.. _folders.Where(item => !PathsEqual(ToLocalPath(item), root))];
-            foreach (var key in _documents.Where(pair => !pair.Value.IsOpen &&
-                         IsUnderRoot(ToLocalPath(pair.Value.Uri), root)).Select(static pair => pair.Key).ToArray())
-            {
-                _documents.Remove(key);
-                RemoveAnalysis(key);
-                DocumentRemoved?.Invoke(new Uri(key, UriKind.Absolute));
-            }
-
-            _documentSetGeneration++;
-            InvalidateIndexNoLock();
-        }
-
-        ScheduleIndex("remove-folder");
+        Initialize(Folders.Where(item => !PathsEqual(ToLocalPath(item), root)));
     }
 
     /// <summary>
@@ -435,7 +481,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
     /// </summary>
     public void ConfigureAnalysisExclusions(IEnumerable<string?>? patterns, bool? autoDetect)
     {
-        var normalized = (patterns ?? [])
+        var normalized = (patterns ?? _excludePatterns)
             .Where(static pattern => !string.IsNullOrWhiteSpace(pattern))
             .Select(static pattern => pattern!.Trim())
             .Where(static pattern => pattern.Length > 0)
@@ -469,6 +515,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 RemoveAnalysis(key);
                 _indexStatus.Remove(key);
                 _indexErrors.Remove(key);
+                _perDocumentDeclarations.Remove(key);
                 DocumentRemoved?.Invoke(new Uri(key, UriKind.Absolute));
                 removedAny = true;
             }
@@ -479,17 +526,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
         if (!_folders.IsEmpty)
         {
-            _ = Task.Run(() =>
-            {
-                try
-                {
-                    LoadFolders(_folders, "configure-analysis-exclusions");
-                }
-                finally
-                {
-                    _initialScanCompletion.TrySetResult();
-                }
-            });
+            Initialize(Folders);
         }
         else if (removedAny)
         {
@@ -624,6 +661,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
+            CancelChangeNoLock(uri);
             // Opening a corpus document whose content matches what the editor sends
             // (the preview-tab case after a navigation) changes nothing the index
             // depends on: keep the snapshot, declarations, and per-document analyses
@@ -671,7 +709,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
         // empty or missing on disk would otherwise leave the declaration gate closed
         // forever, and every subsequent analysis request would hang waiting for it.
         SignalDeclarationsReady();
-        if (_folders.IsEmpty)
+        if (_folders.IsEmpty && uri.IsFile)
         {
             // No workspace folder was registered (for example a single-file session). Scan the
             // opened document's directory tree, including ancestor directories' direct .lua files,
@@ -752,7 +790,10 @@ internal sealed class LanguageServerWorkspace : IDisposable
             {
                 foreach (var pair in added)
                 {
-                    _perDocumentDeclarations[pair.Key] = pair.Value;
+                    if (!_documents.ContainsKey(pair.Key))
+                    {
+                        _perDocumentDeclarations[pair.Key] = pair.Value;
+                    }
                 }
 
                 RebuildExternalTypeDeclarationsNoLock();
@@ -779,47 +820,110 @@ internal sealed class LanguageServerWorkspace : IDisposable
         }
     }
 
-    public bool Change(Uri uri, int version, IReadOnlyList<LspTextChange> changes)
+    public bool Change(Uri uri, int version, IReadOnlyList<LspTextChange> changes) =>
+        ApplyChanges(uri, version, changes, isSave: false);
+
+    public void Save(Uri uri, string text) =>
+        ApplyChanges(uri, 0, [new LspTextChange(null, text)], isSave: true);
+
+    private bool ApplyChanges(Uri uri, int version, IReadOnlyList<LspTextChange> changes, bool isSave)
     {
+        LspTextDocument updated;
+        CancellationTokenSource pending;
         lock (_gate)
         {
             ThrowIfDisposed();
             if (!_documents.TryGetValue(uri.AbsoluteUri, out var document) ||
-                !document.IsOpen || version <= document.Version)
+                !document.IsOpen || (!isSave && version <= document.Version))
             {
                 return false;
             }
 
-            // An empty change list is a version bump (some clients send these on
-            // focus changes); it changes nothing the index depends on.
-            if (changes.Count == 0)
+            if (isSave)
             {
-                _documents[uri.AbsoluteUri] = document.WithVersion(version);
-                return true;
+                if (document.Text == changes[0].Text)
+                {
+                    return true;
+                }
+
+                // didSave has no version. Only didChange advances the client's counter.
+                version = document.Version;
             }
 
-            _documents[uri.AbsoluteUri] = document.Apply(version, changes);
+            updated = document.Apply(version, changes);
+            CancelChangeNoLock(uri);
+            _documents[uri.AbsoluteUri] = updated;
             RemoveAnalysis(uri.AbsoluteUri);
             _indexStatus[uri.AbsoluteUri] = FileIndexStatus.Pending;
             _indexErrors.Remove(uri.AbsoluteUri);
-            // An edit changes one document's content, not the corpus: the previous
-            // snapshot keeps serving cross-file navigation until the replacement
-            // round stores (slightly stale beats a null window measured in tens of
-            // seconds on large workspaces).
+            pending = new CancellationTokenSource();
+            _pendingChanges.Add(uri.AbsoluteUri, pending);
+            _documentSetGeneration++;
             InvalidateIndexNoLock(keepStaleSnapshot: true);
         }
 
-        var changedText = _documents.TryGetValue(uri.AbsoluteUri, out var changedDocument)
-            ? changedDocument.Text
-            : null;
-        if (changedText is not null)
-        {
-            UpdateDocumentTypeDeclarations(uri.AbsoluteUri, changedText);
-        }
-
-        _ = AnalyzeAndPublishAsync(uri, version, CancellationToken.None);
-        ScheduleIndex("didChange");
+        _ = PublishChangeAsync(updated, pending);
+        ScheduleIndex("didChange", delayMilliseconds: 180);
         return true;
+    }
+
+    private void CancelChangeNoLock(Uri uri)
+    {
+        if (_pendingChanges.Remove(uri.AbsoluteUri, out var pending))
+        {
+            pending.Cancel();
+        }
+    }
+
+    // Synchronize immediately. Only background work waits for typing to pause.
+    private async Task PublishChangeAsync(LspTextDocument document, CancellationTokenSource pending)
+    {
+        var key = document.Uri.AbsoluteUri;
+        try
+        {
+            await Task.Delay(80, pending.Token).ConfigureAwait(false);
+            var declarations = ScanTypeDeclarations(document.Utf8.Span, key);
+            lock (_gate)
+            {
+                pending.Token.ThrowIfCancellationRequested();
+                if (declarations.Count != 0 || _perDocumentDeclarations.GetValueOrDefault(key)?.Count > 0)
+                {
+                    _perDocumentDeclarations[key] = declarations;
+                    RebuildExternalTypeDeclarationsNoLock();
+                }
+            }
+
+            await AnalyzeAndPublishAsync(document.Uri, document.Version, pending.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (pending.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException and
+            not StackOverflowException and not AccessViolationException)
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(document, _documents.GetValueOrDefault(key)))
+                {
+                    _indexStatus[key] = FileIndexStatus.Failed;
+                    _indexErrors[key] = exception.Message;
+                }
+            }
+
+            LogInfo($"Lunil workspace: document update failed for {key}: {exception.Message}");
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (_pendingChanges.GetValueOrDefault(key) == pending)
+                {
+                    _pendingChanges.Remove(key);
+                }
+
+                pending.Dispose();
+            }
+        }
     }
 
     public void Close(Uri uri)
@@ -829,8 +933,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
         var contentUnchanged = false;
         ImmutableArray<Uri> folders;
         WorkspaceFileFilter? filter;
+        bool hadPendingChange;
         lock (_gate)
         {
+            hadPendingChange = _pendingChanges.ContainsKey(uri.AbsoluteUri);
+            CancelChangeNoLock(uri);
             folders = _folders;
             filter = _fileFilter;
         }
@@ -868,20 +975,26 @@ internal sealed class LanguageServerWorkspace : IDisposable
                     existing is not null &&
                     string.Equals(existing.Text, disk.Text, StringComparison.Ordinal);
                 _documents[uri.AbsoluteUri] = disk;
-                _indexStatus[uri.AbsoluteUri] = FileIndexStatus.Pending;
+                _indexStatus[uri.AbsoluteUri] = contentUnchanged ? FileIndexStatus.Succeeded : FileIndexStatus.Pending;
                 _indexErrors.Remove(uri.AbsoluteUri);
             }
 
             RemoveAnalysis(uri.AbsoluteUri);
-            _documentSetGeneration++;
-            // Closing back to the on-disk version is a content change (stale-keep);
-            // a document that vanished from disk leaves the corpus (drop).
-            InvalidateIndexNoLock(keepStaleSnapshot: disk is not null || contentUnchanged);
+            if (!contentUnchanged)
+            {
+                _documentSetGeneration++;
+                InvalidateIndexNoLock(keepStaleSnapshot: disk is not null);
+            }
         }
 
         if (contentUnchanged)
         {
-            // Pure tab close with no edits: nothing changed, no rebuild.
+            // Closing immediately after a save may have cancelled a queued declaration scan.
+            if (hadPendingChange)
+            {
+                UpdateDocumentTypeDeclarations(uri.AbsoluteUri, disk!.Text);
+            }
+
             if (DiagnosticsPublished is { } publish)
             {
                 _ = publish(uri, null, []);
@@ -954,9 +1067,16 @@ internal sealed class LanguageServerWorkspace : IDisposable
             exclusion = ClassifyDiskExclusion(uri, filter, folders);
         }
 
+        var disk = deleted || exclusion is not null ? null : LoadDiskDocument(uri, 0);
         var contentUnchanged = false;
         lock (_gate)
         {
+            if (_disposed || _documents.GetValueOrDefault(uri.AbsoluteUri)?.IsOpen == true ||
+                !_folders.SequenceEqual(folders) || !ReferenceEquals(filter, _fileFilter))
+            {
+                return;
+            }
+
             var wasExcluded = _excludedFiles.TryGetValue(uri.AbsoluteUri, out var previousReason);
             if (wasExcluded && !deleted && exclusion == previousReason)
             {
@@ -988,9 +1108,9 @@ internal sealed class LanguageServerWorkspace : IDisposable
             else
             {
                 _excludedFiles.Remove(uri.AbsoluteUri);
-                var disk = LoadDiskDocument(uri, 0);
-                if (_documents.TryGetValue(uri.AbsoluteUri, out var current) &&
-                    string.Equals(current.Text, disk.Text, StringComparison.Ordinal))
+                if (disk is null) return;
+                if (_documents.TryGetValue(uri.AbsoluteUri, out var current) && !current.IsTrimmed &&
+                    current.Utf8.Span.SequenceEqual(disk.Utf8.Span))
                 {
                     // A watcher event with unchanged content (an mtime touch, an SVN
                     // status pass, a formatter no-op) is not a real change: keep the
@@ -1022,15 +1142,20 @@ internal sealed class LanguageServerWorkspace : IDisposable
             return;
         }
 
-        if (_documents.TryGetValue(uri.AbsoluteUri, out var watched))
+        var declarations = disk is null ? null : ScanTypeDeclarations(disk.Utf8.Span, uri.AbsoluteUri);
+        lock (_gate)
         {
-            UpdateDocumentTypeDeclarations(uri.AbsoluteUri, watched.Text);
-        }
-        else
-        {
-            lock (_gate)
+            if (ReferenceEquals(_documents.GetValueOrDefault(uri.AbsoluteUri), disk))
             {
-                _perDocumentDeclarations.Remove(uri.AbsoluteUri);
+                if (declarations is null)
+                {
+                    _perDocumentDeclarations.Remove(uri.AbsoluteUri);
+                }
+                else
+                {
+                    _perDocumentDeclarations[uri.AbsoluteUri] = declarations;
+                }
+
                 RebuildExternalTypeDeclarationsNoLock();
             }
         }
@@ -1040,18 +1165,30 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
     public void ConfigureHostContract(string? json, string? path)
     {
-        LuaHostAnalysisContract? contract = null;
-        if (!string.IsNullOrWhiteSpace(json))
+        if (string.IsNullOrWhiteSpace(json))
         {
-            contract = LuaHostAnalysisContract.ParseJson(json);
-        }
-        else if (!string.IsNullOrWhiteSpace(path))
-        {
-            contract = LuaHostAnalysisContract.ParseJson(File.ReadAllText(Path.GetFullPath(path)));
+            json = null;
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                var folder = Folders.FirstOrDefault();
+                var directory = folder is null ? Directory.GetCurrentDirectory() :
+                    Path.TrimEndingDirectorySeparator(ToLocalPath(folder));
+                var expanded = path.Replace("${workspaceFolder}", directory, StringComparison.Ordinal);
+                json = File.ReadAllText(Path.GetFullPath(expanded, directory));
+            }
         }
 
+        if (_hostContractSource == json)
+        {
+            return;
+        }
+
+        var contract = json is null ? null : LuaHostAnalysisContract.ParseJson(json);
+        var globals = contract?.CreateGlobalTypes() ?? ImmutableDictionary<string, LuaType>.Empty;
         lock (_gate)
         {
+            _hostContractSource = json;
+            _hostGlobals = globals;
             _hostContract = contract;
             var previous = _workspace;
             _workspace = CreateWorkspace(contract);
@@ -1077,6 +1214,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
         lock (_gate)
         {
+            if (normalized.SequenceEqual(_requireSearchPaths))
+            {
+                return;
+            }
+
             _requireSearchPaths = normalized;
             var previous = _workspace;
             _workspace = CreateWorkspace(_hostContract);
@@ -1196,7 +1338,8 @@ internal sealed class LanguageServerWorkspace : IDisposable
         {
             try
             {
-                var expanded = raw;
+                var expanded = workspaceRoot is null ? raw :
+                    raw.Replace("${workspaceFolder}", Path.TrimEndingDirectorySeparator(workspaceRoot), StringComparison.Ordinal);
                 if (!Path.IsPathRooted(expanded))
                 {
                     if (workspaceRoot is null)
@@ -1230,6 +1373,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 _documents.Remove(key);
                 _indexStatus.Remove(key);
                 _indexErrors.Remove(key);
+                _perDocumentDeclarations.Remove(key);
                 RemoveAnalysis(key);
                 DocumentRemoved?.Invoke(new Uri(key, UriKind.Absolute));
             }
@@ -1264,9 +1408,14 @@ internal sealed class LanguageServerWorkspace : IDisposable
     }
 
     /// <summary>Re-reads the configured library folders from disk (`Lunil: Reindex Workspace`).</summary>
-    public void ReloadLibraryFolders() => ConfigureLibraryFolders(_libraryPaths);
+    public Task ReloadLibraryFoldersAsync(CancellationToken cancellationToken)
+    {
+        var folders = _libraryFolders;
+        return folders.IsEmpty ? Task.CompletedTask :
+            Task.Run(() => LoadLibraryFolders(folders, schedule: false), cancellationToken);
+    }
 
-    private void LoadLibraryFolders(ImmutableArray<Uri> folders)
+    private void LoadLibraryFolders(ImmutableArray<Uri> folders, bool schedule = true)
     {
         var paths = new List<string>();
         foreach (var folder in folders)
@@ -1277,7 +1426,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
         var loaded = new System.Collections.Concurrent.ConcurrentDictionary<string, LspTextDocument>(StringComparer.Ordinal);
         Parallel.ForEach(
             paths,
-            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(4, Environment.ProcessorCount) },
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 4, 12) },
             path =>
             {
                 try
@@ -1302,6 +1451,18 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 return;
             }
 
+            foreach (var key in _documents.Where(pair => !pair.Value.IsOpen && !loaded.ContainsKey(pair.Key) &&
+                         pair.Value.Uri.IsFile && IsUnderAnyRoot(ToLocalPath(pair.Value.Uri), folders))
+                     .Select(static pair => pair.Key).ToArray())
+            {
+                _documents.Remove(key);
+                _indexStatus.Remove(key);
+                _indexErrors.Remove(key);
+                _perDocumentDeclarations.Remove(key);
+                RemoveAnalysis(key);
+                DocumentRemoved?.Invoke(new Uri(key, UriKind.Absolute));
+            }
+
             foreach (var pair in loaded)
             {
                 if (!_documents.TryGetValue(pair.Key, out var existing) || !existing.IsOpen)
@@ -1316,7 +1477,10 @@ internal sealed class LanguageServerWorkspace : IDisposable
         }
 
         ScanAllTypeDeclarations();
-        ScheduleIndex("load-library-folders");
+        if (schedule)
+        {
+            ScheduleIndex("load-library-folders");
+        }
     }
 
     private static bool IsUnderAnyRoot(string path, ImmutableArray<Uri> roots) =>
@@ -1386,7 +1550,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
     {
         try
         {
-            var source = LuaSourceDocument.FromBytes(document.Utf8.Span, document.Uri.AbsoluteUri);
+            var source = LuaSourceDocument.FromOwnedBytes(document.Utf8Array, document.Uri.AbsoluteUri);
             var snapshot = _frontEnd.Process(
                 source, LuaFrontEndStage.Analysis, LuaAnalysisEnvironment.Empty);
             var names = new SortedSet<string>(StringComparer.Ordinal);
@@ -1507,48 +1671,65 @@ internal sealed class LanguageServerWorkspace : IDisposable
         Uri uri,
         CancellationToken cancellationToken)
     {
-        LspTextDocument document;
-        int environmentGeneration;
-        ImmutableDictionary<string, LuaType> libraryGlobals;
-        ImmutableDictionary<string, LuaType> moduleTypes;
-        LanguageDocumentAnalysis? cachedCandidate = null;
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<LanguageDocumentAnalysis?> shared;
         lock (_gate)
         {
-            if (!_documents.TryGetValue(uri.AbsoluteUri, out document!))
+            if (!_documents.TryGetValue(uri.AbsoluteUri, out var current) || _disposed)
             {
                 return null;
             }
 
-            environmentGeneration = _environmentGeneration;
-            libraryGlobals = _libraryGlobals;
-            moduleTypes = GetModuleTypesNoLock();
-            // Cheap identity checks stay inside the global lock; the full byte
-            // comparison (which may rehydrate a trimmed document from disk) runs
-            // outside so hover/definition never blocks every other request.
             if (_analyses.TryGetValue(uri.AbsoluteUri, out var cached) &&
-                cached.Document.Version == document.Version &&
-                cached.EnvironmentGeneration == environmentGeneration &&
-                cached.Document.ByteLength == document.ByteLength)
+                ReferenceEquals(current, cached.Document) && cached.EnvironmentGeneration == _environmentGeneration)
             {
-                cachedCandidate = cached;
+                TouchAnalysis(uri.AbsoluteUri);
+                return cached;
+            }
+
+            var key = (current, _environmentGeneration);
+            if (!_runningAnalyses.TryGetValue(key, out shared!))
+            {
+                shared = AnalyzeDocumentAsync(current, _environmentGeneration);
+                _runningAnalyses.Add(key, shared);
             }
         }
 
-        if (cachedCandidate is not null)
+        // Cancel only this reader. Other requests and diagnostics share the same compilation.
+        return await shared.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<LanguageDocumentAnalysis?> AnalyzeDocumentAsync(LspTextDocument document, int generation)
+    {
+        try
         {
-            var candidate = cachedCandidate;
-            if (candidate.Document.Utf8.Span.SequenceEqual(document.Utf8.Span))
+            await Task.Yield();
+            return await AnalyzeCurrentDocumentAsync(document, generation, CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
             {
-                lock (_gate)
-                {
-                    if (_documents.TryGetValue(uri.AbsoluteUri, out var current) &&
-                        ReferenceEquals(current, document))
-                    {
-                        TouchAnalysis(uri.AbsoluteUri);
-                        return candidate;
-                    }
-                }
+                _runningAnalyses.Remove((document, generation));
             }
+        }
+    }
+
+    private async Task<LanguageDocumentAnalysis?> AnalyzeCurrentDocumentAsync(
+        LspTextDocument document, int environmentGeneration, CancellationToken cancellationToken)
+    {
+        var uri = document.Uri;
+        ImmutableDictionary<string, LuaType> libraryGlobals;
+        ImmutableDictionary<string, LuaType> moduleTypes;
+        lock (_gate)
+        {
+            if (_disposed || !ReferenceEquals(_documents.GetValueOrDefault(uri.AbsoluteUri), document))
+            {
+                return null;
+            }
+
+            libraryGlobals = _libraryGlobals;
+            moduleTypes = GetModuleTypesNoLock();
         }
 
         // Interactive use pins this document's residency for the next eviction pass.
@@ -1560,8 +1741,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
         {
             hostContract = _hostContract;
         }
-        await Task.CompletedTask.ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
+
 
         // Wait for the initial workspace declaration scan so cross-file @class/@alias/@enum types
         // resolve correctly on the very first analyses (avoids stale LUA6001 races at startup).
@@ -1587,7 +1767,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
             }
         }
 
-        var source = LuaSourceDocument.FromBytes(document.Utf8.Span, document.Uri.AbsoluteUri);
+        var source = LuaSourceDocument.FromOwnedBytes(document.Utf8Array, document.Uri.AbsoluteUri);
         // Merge workspace globals (game, settings, logger, ... — collected from every
         // module's analysis) with library stub globals: a global defined in any Lua
         // file resolves with its real type in every other file, no configuration.
@@ -1633,9 +1813,13 @@ internal sealed class LanguageServerWorkspace : IDisposable
         lock (_gate)
         {
             if (_documents.TryGetValue(uri.AbsoluteUri, out var current) &&
-                current.Version == document.Version && current.Text == document.Text)
+                ReferenceEquals(current, document) && !_disposed)
             {
-                StoreAnalysis(uri.AbsoluteUri, result);
+                if (_environmentGeneration == environmentGeneration)
+                {
+                    StoreAnalysis(uri.AbsoluteUri, result);
+                }
+
                 return result;
             }
         }
@@ -1649,11 +1833,14 @@ internal sealed class LanguageServerWorkspace : IDisposable
         if (_analyses.TryGetValue(key, out var previous))
         {
             _cachedAnalysisBytes -= EstimateAnalysisBytes(previous);
-            _analysisOrder.Remove(key);
+            TouchAnalysis(key);
+        }
+        else
+        {
+            _analysisNodes.Add(key, _analysisOrder.AddLast(key));
         }
 
         _analyses[key] = analysis;
-        _analysisOrder.AddLast(key);
         _cachedAnalysisBytes += EstimateAnalysisBytes(analysis);
         EvictAnalysesOverBudget();
     }
@@ -1661,8 +1848,12 @@ internal sealed class LanguageServerWorkspace : IDisposable
     /// <summary>Marks a cached analysis as most recently used; caller holds <see cref="_gate"/>.</summary>
     private void TouchAnalysis(string key)
     {
-        _analysisOrder.Remove(key);
-        _analysisOrder.AddLast(key);
+        var node = _analysisNodes[key];
+        if (node.Next is not null)
+        {
+            _analysisOrder.Remove(node);
+            _analysisOrder.AddLast(node);
+        }
     }
 
     /// <summary>
@@ -1685,6 +1876,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 }
 
                 _analysisOrder.Remove(node);
+                _analysisNodes.Remove(node.Value);
                 _analyses.Remove(node.Value);
             }
 
@@ -1700,13 +1892,17 @@ internal sealed class LanguageServerWorkspace : IDisposable
         }
 
         _analyses.Remove(key);
-        _analysisOrder.Remove(key);
+        if (_analysisNodes.Remove(key, out var node))
+        {
+            _analysisOrder.Remove(node);
+        }
     }
 
     private void ClearAnalyses()
     {
         _analyses.Clear();
         _analysisOrder.Clear();
+        _analysisNodes.Clear();
         _cachedAnalysisBytes = 0;
     }
 
@@ -1722,6 +1918,16 @@ internal sealed class LanguageServerWorkspace : IDisposable
         analysis.Compilation.SemanticModel.UnifiedReferences.Length * 96L +
         analysis.Compilation.Analysis.Functions.Length * 512L);
 
+    // Navigation can tolerate the last index during a rebuild. Edits cannot.
+    internal LuaWorkspaceCompactSnapshot? GetCurrentSnapshot()
+    {
+        lock (_gate)
+        {
+            return !_snapshotRestored && _snapshotGeneration == _generation && _watchedFileWork.IsCompleted
+                ? _snapshot : null;
+        }
+    }
+
     public LuaWorkspaceCompactSnapshot? GetSnapshot()
     {
         lock (_gate)
@@ -1729,13 +1935,12 @@ internal sealed class LanguageServerWorkspace : IDisposable
             // Lazy restore: configuration (require search paths, class factories)
             // arrives after initialize and changes the fingerprint, so the restore
             // retries whenever the fingerprint moves and no round has stored yet.
-            if (_snapshot is null && !SnapshotPersistenceDisabled)
+            if (_snapshot is null && !SnapshotPersistenceDisabled && !_folders.IsEmpty)
             {
                 var fingerprint = SnapshotFingerprint();
                 if (!string.Equals(fingerprint, _lastSnapshotLoadFingerprintAttempt, StringComparison.Ordinal))
                 {
-                    _lastSnapshotLoadFingerprintAttempt = fingerprint;
-                    TryLoadNavigationSnapshotNoLock();
+                    PrefetchNavigationSnapshot();
                 }
             }
 
@@ -1744,20 +1949,14 @@ internal sealed class LanguageServerWorkspace : IDisposable
     }
 
     /// <summary>
-    /// The declared type of a global: embedded stdlib definitions first, then globals
-    /// declared by library stub folders (host-injected APIs). Host contract globals
-    /// surface through analysis instead.
+    /// Host contract and stub globals take precedence over standard library defaults.
     /// </summary>
     public bool TryGetKnownGlobalType(string name, out LuaType type)
     {
-        if (Builtin.Globals.TryGetValue(name, out type!))
-        {
-            return true;
-        }
-
         lock (_gate)
         {
-            return _libraryGlobals.TryGetValue(name, out type!);
+            return _hostGlobals.TryGetValue(name, out type!) || _libraryGlobals.TryGetValue(name, out type!) ||
+                Builtin.Globals.TryGetValue(name, out type!);
         }
     }
 
@@ -1863,7 +2062,19 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
         try
         {
-            await initialScan.WaitAsync(cancellationToken).ConfigureAwait(false);
+            while (true)
+            {
+                await initialScan.WaitAsync(cancellationToken).ConfigureAwait(false);
+                lock (_gate)
+                {
+                    if (ReferenceEquals(initialScan, _initialScanCompletion.Task))
+                    {
+                        break;
+                    }
+
+                    initialScan = _initialScanCompletion.Task;
+                }
+            }
         }
         catch (OperationCanceledException)
         {
@@ -1920,7 +2131,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
         try
         {
-            await prefetch.WaitAsync(TimeSpan.FromSeconds(120), CancellationToken.None).ConfigureAwait(false);
+            await prefetch.WaitAsync(TimeSpan.FromSeconds(120), cancellationToken).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
@@ -1944,6 +2155,33 @@ internal sealed class LanguageServerWorkspace : IDisposable
             }
 
             snapshot = await workspace.AnalyzeCompactAsync(documents, externallyProvidedModules, cancellationToken).ConfigureAwait(false);
+        }
+
+        // A rebuild still validates every input and refreshes diagnostics and metrics.
+        // If the same overlay and environment produced the exact same graph, its
+        // lookup tables and persisted navigation data are already up to date.
+        bool unchanged;
+        lock (_gate)
+        {
+            unchanged = !_disposed && !_snapshotRestored && !cancellationToken.IsCancellationRequested &&
+                _generation == generation && _snapshotGeneration == generation &&
+                _documentSetGeneration == documentSetGeneration && ReferenceEquals(workspace, _workspace) &&
+                ReferenceEquals(_snapshot?.ExportGraph, snapshot.ExportGraph) &&
+                _indexErrors.Count == 0 && _indexStatus.Values.All(static status => status == FileIndexStatus.Succeeded);
+            if (unchanged)
+            {
+                _snapshot = snapshot;
+                if (_moduleTypesSnapshot is not null) _moduleTypesSnapshot = snapshot;
+                if (_externalClassMembersSnapshot is not null) _externalClassMembersSnapshot = snapshot;
+                if (_uriBySnapshotModuleSource is not null) _uriBySnapshotModuleSource = snapshot;
+                TrimClosedDocumentsOverBudget();
+            }
+        }
+
+        if (unchanged)
+        {
+            ReportCorpusProgress(LuaWorkspaceProgressPhase.Completed, snapshot.Modules.Length, snapshot.Modules.Length);
+            return;
         }
 
         // Library stub globals participate in the environment-generation signature, so
@@ -1984,11 +2222,12 @@ internal sealed class LanguageServerWorkspace : IDisposable
             // in flight, which could drop the only rebuild that ever observed the
             // library globals and leave them empty forever. Corpus mutations all
             // schedule a follow-up rebuild, so a skipped store is always retried.
-            if (documentSetGeneration == _documentSetGeneration &&
+            if (!_disposed && !cancellationToken.IsCancellationRequested && documentSetGeneration == _documentSetGeneration &&
                 ReferenceEquals(workspace, _workspace))
             {
                 var previousSnapshotWasNull = _snapshot is null;
-                _snapshot = snapshot;
+                ReplaceSnapshotNoLock(snapshot);
+                _snapshotGeneration = generation;
                 _snapshotRestored = false;
                 _libraryGlobals = libraryGlobals;
                 // Analyses produced before this snapshot existed were denied workspace
@@ -2027,8 +2266,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
                 // Persist the navigation surface so the next server start serves search
                 // and navigation before its first rebuild.
-                snapshotSaveFingerprint = SnapshotFingerprint();
-                snapshotSavePath = SnapshotCachePath(snapshotSaveFingerprint);
+                if (!_folders.IsEmpty && documentSnapshot.All(static doc => doc.Uri.IsFile))
+                {
+                    snapshotSaveFingerprint = SnapshotFingerprint();
+                    snapshotSavePath = SnapshotCachePath(snapshotSaveFingerprint);
+                }
             }
 
             // The rebuild just touched every source; now drop cold closed documents'
@@ -2053,11 +2295,28 @@ internal sealed class LanguageServerWorkspace : IDisposable
             _ = Task.Run(() =>
             {
                 var saveWatch = System.Diagnostics.Stopwatch.StartNew();
-                snapshotToSave.SaveNavigationSnapshot(savePath, saveFingerprint);
                 ImmutableArray<Uri> saveFolders;
                 lock (_gate)
                 {
-                    saveFolders = _folders;
+                    if (_disposed || _documentSetGeneration != documentSetGeneration || _snapshot != snapshotToSave) return;
+                    saveFolders = _folders.AddRange(_libraryFolders);
+                }
+
+                // The disk manifest must never certify unsaved editor overlays.
+                try
+                {
+                    foreach (var doc in documentSnapshot)
+                    {
+                        if (doc.IsOpen && (!IsUnderAnyRoot(ToLocalPath(doc.Uri), saveFolders) ||
+                            !doc.Utf8.Span.SequenceEqual(LoadDiskDocument(doc.Uri, 0).Utf8.Span)))
+                        {
+                            return;
+                        }
+                    }
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    return;
                 }
 
                 var manifest = ComputeCorpusManifestHash(saveFolders);
@@ -2065,7 +2324,14 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 {
                     try
                     {
+                        lock (_gate)
+                        {
+                            if (_disposed || _documentSetGeneration != documentSetGeneration || _snapshot != snapshotToSave) return;
+                        }
+
+                        snapshotToSave.SaveNavigationSnapshot(savePath, saveFingerprint);
                         File.WriteAllText(SnapshotManifestPath(savePath), manifest);
+                        PruneOldSnapshots(savePath);
                     }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                     {
@@ -2077,6 +2343,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 saveWatch.Stop();
                 LogInfo($"Lunil workspace: navigation snapshot saved in {saveWatch.ElapsedMilliseconds}ms");
             }, CancellationToken.None);
+        }
+
+        if (ReferenceEquals(snapshot, _snapshot))
+        {
+            ReportCorpusProgress(LuaWorkspaceProgressPhase.Completed, snapshot.Modules.Length, snapshot.Modules.Length);
         }
 
         if (openDocuments is not null)
@@ -2099,6 +2370,12 @@ internal sealed class LanguageServerWorkspace : IDisposable
         // whole symbol universe per class declaration was O(declarations × symbols)
         // — 16 seconds on a 24k-file corpus, computed under _gate during the round
         // store and freezing every concurrent navigation request.
+        var classes = GetClassDeclarations();
+        if (classes.IsEmpty)
+        {
+            return string.Empty;
+        }
+
         var plainNamesByModule = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         foreach (var symbol in snapshot.ExportGraph.Symbols)
         {
@@ -2117,7 +2394,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
         }
 
         var builder = new System.Text.StringBuilder();
-        foreach (var declaration in GetClassDeclarations())
+        foreach (var declaration in classes)
         {
             builder.Append(declaration.ModuleName).Append(':').Append(declaration.Name).Append('=');
             if (plainNamesByModule.TryGetValue(declaration.ModuleName, out var moduleNames))
@@ -2212,6 +2489,13 @@ internal sealed class LanguageServerWorkspace : IDisposable
             }
 
             _disposed = true;
+            foreach (var pending in _pendingChanges.Values.ToArray())
+            {
+                pending.Cancel();
+            }
+
+            _pendingChanges.Clear();
+            _initialScanCompletion.TrySetResult();
             _indexCancellation?.Cancel();
             _indexCancellation?.Dispose();
             _workspace.Dispose();
@@ -2652,6 +2936,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
     public ImmutableDictionary<string, ImmutableArray<string>> GetClassMixins()
     {
         var declarations = GetClassDeclarations();
+        if (declarations.IsEmpty)
+        {
+            return ImmutableDictionary<string, ImmutableArray<string>>.Empty;
+        }
+
         int generation;
         LspTextDocument[] documents;
         lock (_gate)
@@ -2729,12 +3018,23 @@ internal sealed class LanguageServerWorkspace : IDisposable
     }
 
     /// <summary>Returns the per-document index status counts for progress display.</summary>
-    public JsonObject GetIndexStatus()
+    internal int ExcludedCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _excludedFiles.Count;
+            }
+        }
+    }
+
+    public JsonObject GetIndexStatus(bool includeFiles = true)
     {
         var failedFiles = new List<(string Uri, string? Error)>();
         var pendingFiles = new List<string>();
         var excludedFiles = new List<(string Uri, string Reason)>();
-        int total, succeeded, failed, inProgress, pending;
+        int total, succeeded, failed, inProgress, pending, excluded;
         lock (_gate)
         {
             total = _indexStatus.Count;
@@ -2751,21 +3051,25 @@ internal sealed class LanguageServerWorkspace : IDisposable
                         break;
                     case FileIndexStatus.Failed:
                         failed++;
-                        failedFiles.Add((pair.Key, _indexErrors.GetValueOrDefault(pair.Key)));
+                        if (includeFiles && failedFiles.Count < 200) failedFiles.Add((pair.Key, _indexErrors.GetValueOrDefault(pair.Key)));
                         break;
                     case FileIndexStatus.InProgress:
                         inProgress++;
                         break;
                     case FileIndexStatus.Pending:
                         pending++;
-                        pendingFiles.Add(pair.Key);
+                        if (includeFiles && pendingFiles.Count < 200) pendingFiles.Add(pair.Key);
                         break;
                 }
             }
 
-            foreach (var pair in _excludedFiles)
+            excluded = _excludedFiles.Count;
+            if (includeFiles)
             {
-                excludedFiles.Add((pair.Key, pair.Value));
+                foreach (var pair in _excludedFiles)
+                {
+                    excludedFiles.Add((pair.Key, pair.Value));
+                }
             }
         }
 
@@ -2777,13 +3081,13 @@ internal sealed class LanguageServerWorkspace : IDisposable
             ["failed"] = failed,
             ["inProgress"] = inProgress,
             ["pending"] = pending,
-            ["excluded"] = excludedFiles.Count,
-            ["failedFiles"] = new JsonArray(failedFiles.Take(200).Select(static item => (JsonNode?)new JsonObject
+            ["excluded"] = excluded,
+            ["failedFiles"] = new JsonArray(failedFiles.Select(static item => (JsonNode?)new JsonObject
             {
                 ["uri"] = item.Uri,
                 ["error"] = item.Error,
             }).ToArray()),
-            ["pendingFiles"] = new JsonArray(pendingFiles.Take(200).Select(static item => (JsonNode?)item).ToArray()),
+            ["pendingFiles"] = new JsonArray(pendingFiles.Select(static item => (JsonNode?)item).ToArray()),
             ["excludedFiles"] = new JsonArray(excludedFiles
                 .OrderBy(static item => item.Uri, StringComparer.Ordinal)
                 .Take(200)
@@ -2842,13 +3146,15 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
         lock (_gate)
         {
-            foreach (var pair in results)
+            foreach (var (key, document) in documents)
             {
-                _perDocumentDeclarations[pair.Key] = pair.Value;
+                if (ReferenceEquals(_documents.GetValueOrDefault(key), document))
+                {
+                    _perDocumentDeclarations[key] = results[key];
+                }
             }
 
             RebuildExternalTypeDeclarationsNoLock();
-            _declarationsGeneration++;
             ClearAnalyses();
             InvalidateIndexNoLock();
             TrimClosedDocumentsOverBudget();
@@ -2872,6 +3178,13 @@ internal sealed class LanguageServerWorkspace : IDisposable
         ReadOnlySpan<byte> utf8,
         string sourceName)
     {
+        // External type declarations require an annotation tag. Most game scripts
+        // contain none, so avoid allocating a complete token stream for this pass.
+        if (!utf8.Contains((byte)'@'))
+        {
+            return ImmutableDictionary<string, LuaExternalTypeDeclaration>.Empty;
+        }
+
         var source = LuaSourceDocument.FromBytes(utf8, sourceName);
         var lexing = LuaLexer.Lex(source.Text, _frontEnd.Options.Lexer with
         {
@@ -2884,7 +3197,8 @@ internal sealed class LanguageServerWorkspace : IDisposable
     private void RebuildExternalTypeDeclarationsNoLock()
     {
         var builder = ImmutableDictionary.CreateBuilder<string, LuaExternalTypeDeclaration>(StringComparer.Ordinal);
-        foreach (var pair in _perDocumentDeclarations.OrderBy(static item => item.Key, StringComparer.Ordinal))
+        foreach (var pair in _perDocumentDeclarations.Where(static item => item.Value.Count != 0)
+                     .OrderBy(static item => item.Key, StringComparer.Ordinal))
         {
             foreach (var declaration in pair.Value)
             {
@@ -2903,7 +3217,9 @@ internal sealed class LanguageServerWorkspace : IDisposable
             _environmentGeneration++;
         }
 
+        _classDeclarations = null;
         _externalTypeDeclarations = rebuilt;
+        _declarationsGeneration++;
     }
 
     private string? _externalTypeDeclarationsSignature;
@@ -2919,6 +3235,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
             int declarationsGeneration;
             lock (_gate)
             {
+                if (_disposed || !_documents.TryGetValue(uri.AbsoluteUri, out var current) || current.Version != version)
+                {
+                    return;
+                }
+
                 _indexStatus[uri.AbsoluteUri] = FileIndexStatus.InProgress;
                 declarationsGeneration = _declarationsGeneration;
             }
@@ -2955,7 +3276,10 @@ internal sealed class LanguageServerWorkspace : IDisposable
                     }
                 }
 
-                var diagnostics = new JsonArray(analysis.Compilation.Diagnostics.Select(diagnostic =>
+                var suppressed = _suppressedDiagnosticCodes;
+                var diagnostics = new JsonArray(analysis.Compilation.Diagnostics
+                    .Where(diagnostic => !suppressed.Contains(diagnostic.Code))
+                    .Select(diagnostic =>
                     (JsonNode?)new JsonObject
                     {
                         ["range"] = ToJson(analysis.Document.ToRange(diagnostic.Span)),
@@ -2965,11 +3289,23 @@ internal sealed class LanguageServerWorkspace : IDisposable
                         ["message"] = diagnostic.Message,
                         ["data"] = new JsonObject { ["phase"] = diagnostic.Phase.ToString() },
                     }).ToArray());
+                lock (_gate)
+                {
+                    if (_disposed || !ReferenceEquals(analysis.Document, _documents.GetValueOrDefault(uri.AbsoluteUri)) ||
+                        !ReferenceEquals(suppressed, _suppressedDiagnosticCodes) || cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                }
+
                 await publish(uri, version, diagnostics).ConfigureAwait(false);
                 lock (_gate)
                 {
-                    _indexStatus[uri.AbsoluteUri] = FileIndexStatus.Succeeded;
-                    _indexErrors.Remove(uri.AbsoluteUri);
+                    if (ReferenceEquals(analysis.Document, _documents.GetValueOrDefault(uri.AbsoluteUri)))
+                    {
+                        _indexStatus[uri.AbsoluteUri] = FileIndexStatus.Succeeded;
+                        _indexErrors.Remove(uri.AbsoluteUri);
+                    }
                 }
             }
             catch (Exception exception) when (exception is not OutOfMemoryException and
@@ -2977,6 +3313,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
             {
                 if (exception is OperationCanceledException || cancellationToken.IsCancellationRequested)
                 {
+                    if (!TryGetDocument(uri, out var active) || active.Version != version)
+                    {
+                        return;
+                    }
+
                     // A cancelled round is not an analysis failure: restore the file to
                     // its retryable pending state instead of reporting "canceled" as an
                     // error.
@@ -3008,9 +3349,8 @@ internal sealed class LanguageServerWorkspace : IDisposable
         }
     }
 
-    private void ScheduleIndex(string? reason = null)
+    private void ScheduleIndex(string? reason = null, int delayMilliseconds = 75)
     {
-        CancellationToken token;
         lock (_gate)
         {
             if (_disposed)
@@ -3021,30 +3361,33 @@ internal sealed class LanguageServerWorkspace : IDisposable
             _indexCancellation?.Cancel();
             _indexCancellation?.Dispose();
             _indexCancellation = new CancellationTokenSource();
-            token = _indexCancellation.Token;
+            // Publish the task in the same critical section as its cancellation source.
+            // The delayed operation handles cancellation even before its first continuation.
+            Volatile.Write(ref _latestIndexSettleTask, RunScheduledIndexAsync(delayMilliseconds, _indexCancellation.Token));
         }
 
-        LogInfo($"reindex scheduled ({reason ?? "unknown"}): generation {_documentSetGeneration}");
-        var settle = Task.Run(async () =>
+        if (reason != "didChange")
         {
-            try
-            {
-                await Task.Delay(75, token).ConfigureAwait(false);
-                await ReindexNowAsync(token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-            }
-            catch (Exception exception) when (exception is not OutOfMemoryException and
-                not StackOverflowException and not AccessViolationException)
-            {
-                // A debounced background rebuild must never surface as an unobserved
-                // task exception; the next edit reschedules a fresh attempt anyway.
-                Console.Error.WriteLine(
-                    $"Lunil workspace: reindex failed: {exception}");
-            }
-        }, token);
-        Interlocked.Exchange(ref _latestIndexSettleTask, settle);
+            LogInfo($"reindex scheduled ({reason ?? "unknown"}): generation {_documentSetGeneration}");
+        }
+    }
+
+    private async Task RunScheduledIndexAsync(int delayMilliseconds, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(delayMilliseconds, token).ConfigureAwait(false);
+            await ReindexNowAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException and
+            not StackOverflowException and not AccessViolationException)
+        {
+            Console.Error.WriteLine($"Lunil workspace: reindex failed: {exception}");
+            ReportCorpusProgress(LuaWorkspaceProgressPhase.Completed, 0, 0);
+        }
     }
 
     /// <summary>
@@ -3126,25 +3469,20 @@ internal sealed class LanguageServerWorkspace : IDisposable
         var readCount = 0;
         Parallel.ForEach(
             paths,
-            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(4, Environment.ProcessorCount) },
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 4, 12) },
             path =>
             {
                 try
                 {
                     var uri = new Uri(Path.GetFullPath(path));
-                    var bytes = File.ReadAllBytes(path);
-                    // Excluded files (user patterns, generated data) never enter the document
-                    // set: their bytes drop here, costing no residency or downstream analysis.
-                    var reason = ClassifyExclusion(uri, bytes, filter, folders);
-                    if (reason is not null)
+                    var exclusion = ClassifyDiskExclusion(uri, filter, folders);
+                    if (exclusion is not null)
                     {
-                        excluded[uri.AbsoluteUri] = reason;
+                        excluded[uri.AbsoluteUri] = exclusion;
                         return;
                     }
 
-                    loaded[uri.AbsoluteUri] = bytes is [0xFF, 0xFE, ..] or [0xFE, 0xFF, ..]
-                        ? new LspTextDocument(uri, 0, DecodeText(bytes), isOpen: false)
-                        : new LspTextDocument(uri, 0, bytes, isOpen: false);
+                    loaded[uri.AbsoluteUri] = LoadDiskDocument(uri, 0);
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -3177,7 +3515,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
             // current set. Do NOT release the declaration gate here: releasing with an empty/partial
             // map lets the first document analyses publish false LUA6001s before the folder scan
             // completes. The gate lifts when a real scan finishes or the first document is opened.
-            if (!_folders.SequenceEqual(folders))
+            if (!_folders.SequenceEqual(folders) || !ReferenceEquals(filter, _fileFilter))
             {
                 LogInfo("Lunil workspace: folders changed during load; deferring to newer load");
                 return;
@@ -3185,6 +3523,15 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
             if (loaded.IsEmpty && excluded.IsEmpty)
             {
+                if (_documents.Count == 0)
+                {
+                    ReportCorpusProgress(LuaWorkspaceProgressPhase.Completed, 0, 0);
+                }
+                else
+                {
+                    ScheduleIndex("empty-folder-scan");
+                }
+
                 LogInfo("Lunil workspace: no .lua files under registered folders; declaration gate stays closed until a document opens or a folder is added");
                 // No documents under the registered folders. The gate stays closed until a document
                 // is opened (its ancestor directory is scanned) or a folder with files is added.
@@ -3292,7 +3639,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
         Parallel.ForEach(
             documents.Where(static document => document.IsTrimmed),
-            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(4, Environment.ProcessorCount) },
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 4, 12) },
             static document => _ = document.Utf8.Span.Length);
     }
 
@@ -3310,9 +3657,18 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
     internal void UpdateSuppressedDiagnosticCodes(IEnumerable<string> codes)
     {
-        _suppressedDiagnosticCodes = codes.ToImmutableHashSet(StringComparer.Ordinal);
+        var normalized = codes.ToImmutableHashSet(StringComparer.Ordinal);
         lock (_gate)
         {
+            if (_suppressedDiagnosticCodes.SetEquals(normalized))
+            {
+                return;
+            }
+
+            _suppressedDiagnosticCodes = normalized;
+            var previous = _workspace;
+            _workspace = CreateWorkspace(_hostContract);
+            previous.Dispose();
             InvalidateIndexNoLock();
         }
 
@@ -3322,6 +3678,8 @@ internal sealed class LanguageServerWorkspace : IDisposable
     private LuaWorkspace CreateWorkspace(LuaHostAnalysisContract? hostContract) => new(new LuaWorkspaceOptions
     {
         HostContract = hostContract,
+        Compiler = _frontEnd.Options,
+        LanguageVersion = _frontEnd.Options.LanguageVersion,
         RequireSearchPaths = _requireSearchPaths,
         ClassFactoryCalls = _classFactoryCalls,
         SuppressedDiagnosticCodes = _suppressedDiagnosticCodes,
@@ -3334,16 +3692,24 @@ internal sealed class LanguageServerWorkspace : IDisposable
         MaximumCacheBytes = LanguageServerMemoryBudget.WorkspaceCacheBytes,
         // Leave headroom for interactive requests (hover, completion) so a full
         // background rebuild cannot saturate every core.
-        MaximumParallelism = Math.Max(2, Environment.ProcessorCount - 2),
+        MaximumParallelism = Math.Clamp(Environment.ProcessorCount - 2, 2, 8),
         DiskCacheDirectory = _snapshotCacheDirectory,
-        Progress = new InlineProgress(progress => _ = ProgressReported?.Invoke(progress)),
+        // The compact workspace finishes before its snapshot and status counts are
+        // published. The editor's final notification belongs after that swap.
+        Progress = new InlineProgress(progress =>
+        {
+            if (progress.Phase != LuaWorkspaceProgressPhase.Completed)
+            {
+                _ = ProgressReported?.Invoke(progress);
+            }
+        }),
     });
 
     /// <summary>
     /// The directory holding the persisted navigation snapshots. One file per workspace
     /// fingerprint (folders + require search paths + class factories + diagnostics
     /// policy): a matching snapshot loads at startup so search and navigation work
-    /// before the first rebuild; anything else is pruned. Tests redirect this to a
+    /// before the first rebuild. Recent snapshots are retained. Tests redirect this to a
     /// scratch directory.
     /// </summary>
     private string _snapshotCacheDirectory = Path.Combine(
@@ -3395,7 +3761,19 @@ internal sealed class LanguageServerWorkspace : IDisposable
             }
 
             Mix(AnalyzerStamp);
-            foreach (var folder in _folders.OrderBy(static item => item.AbsoluteUri, StringComparer.Ordinal))
+            Mix(_frontEnd.Options.LanguageVersion.ToString());
+            foreach (var folder in _folders)
+            {
+                Mix(folder.AbsoluteUri);
+            }
+
+            Mix(_autoDetectDataFiles ? "auto-data" : "all-data");
+            foreach (var pattern in _excludePatterns)
+            {
+                Mix(pattern);
+            }
+
+            foreach (var folder in _libraryFolders)
             {
                 Mix(folder.AbsoluteUri);
             }
@@ -3416,7 +3794,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 Mix(code);
             }
 
-            Mix(_hostContract?.ContractId ?? string.Empty);
+            Mix(_hostContractSource ?? string.Empty);
             return hash.ToString("X16", System.Globalization.CultureInfo.InvariantCulture);
         }
     }
@@ -3427,7 +3805,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
     private static string SnapshotManifestPath(string snapshotPath) => snapshotPath + ".manifest";
 
     /// <summary>
-    /// Hashes every .lua file's relative path and size under the workspace folders. The
+    /// Hashes each Lua file's relative path, size and modification time. The
     /// snapshot fingerprint only covers configuration, so a snapshot saved while a
     /// version-control sync was rewriting the corpus (partially analyzed modules) could
     /// otherwise be restored indefinitely on a loaded machine whose rounds never
@@ -3441,10 +3819,12 @@ internal sealed class LanguageServerWorkspace : IDisposable
             for (var index = 0; index < folders.Length; index++)
             {
                 var root = ToLocalPath(folders[index]);
-                foreach (var path in Directory.EnumerateFiles(root, "*.lua", SearchOption.AllDirectories))
+                if (!Directory.Exists(root)) return null;
+                foreach (var path in EnumerateLuaFiles(root))
                 {
+                    var info = new FileInfo(path);
                     entries.Add(
-                        $"{index}/{Path.GetRelativePath(root, path).Replace('\\', '/')}|{new FileInfo(path).Length}");
+                        $"{index}/{Path.GetRelativePath(root, path).Replace('\\', '/')}|{info.Length}|{info.LastWriteTimeUtc.Ticks}");
                 }
             }
 
@@ -3460,8 +3840,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
     /// <summary>
     /// Whether the snapshot's saved corpus manifest still matches the files on disk.
-    /// When the folders cannot be enumerated (test fixtures, detached workspaces) the
-    /// manifest could never have been written, so the snapshot is trusted; otherwise a
+    /// When the folders cannot be enumerated the snapshot cannot be verified. A
     /// missing or differing manifest (from before validation, mid-sync saves, or
     /// content churn) invalidates the snapshot.
     /// </summary>
@@ -3470,7 +3849,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
         var current = ComputeCorpusManifestHash(folders);
         if (current is null)
         {
-            return true;
+            return false;
         }
 
         try
@@ -3487,6 +3866,18 @@ internal sealed class LanguageServerWorkspace : IDisposable
         }
     }
 
+    private static void PruneOldSnapshots(string keepPath)
+    {
+        // Switching projects must not evict every other workspace's warm navigation cache.
+        var root = new DirectoryInfo(Path.GetDirectoryName(keepPath)!);
+        foreach (var file in root.EnumerateFiles("snapshot-*.bin")
+                     .Where(file => file.FullName != keepPath)
+                     .OrderByDescending(static file => file.LastWriteTimeUtc).Skip(3))
+        {
+            DeleteSnapshotFilesNoLock(file.FullName);
+        }
+    }
+
     private static void DeleteSnapshotFilesNoLock(string snapshotPath)
     {
         // Caller holds _gate or runs on a worker; failures just leave the files for a
@@ -3495,67 +3886,6 @@ internal sealed class LanguageServerWorkspace : IDisposable
         {
             File.Delete(snapshotPath);
             File.Delete(SnapshotManifestPath(snapshotPath));
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
-
-    /// <summary>
-    /// Loads the persisted navigation snapshot for the current workspace fingerprint, if
-    /// one exists, and prunes snapshots saved for other fingerprints. Search, definition,
-    /// references, and hierarchy work immediately; the first rebuild replaces it.
-    /// </summary>
-    private void TryLoadNavigationSnapshotNoLock()
-    {
-        // Caller holds _gate.
-        if (SnapshotPersistenceDisabled || _snapshot is not null)
-        {
-            return;
-        }
-
-        var folders = _folders;
-        var fingerprint = SnapshotFingerprint();
-        var path = SnapshotCachePath(fingerprint);
-        // Validate the corpus manifest BEFORE spending minutes loading hundreds of MB
-        // that a content change has already invalidated.
-        if (File.Exists(path) && !SnapshotManifestMatches(path, folders))
-        {
-            LogInfo("Lunil workspace: cached snapshot failed the corpus manifest check; rebuilding from scratch");
-            DeleteSnapshotFilesNoLock(path);
-            return;
-        }
-
-        var loaded = LuaWorkspaceCompactSnapshot.TryLoadNavigationSnapshot(path, fingerprint);
-        if (loaded is not null)
-        {
-            _snapshot = loaded;
-            _snapshotRestored = true;
-            // Only a successful load proves this fingerprint is wanted; pruning on a
-            // failed attempt would delete snapshots saved for other configurations
-            // (configuration arrives after initialize, so early attempts fail).
-            PruneOtherSnapshotFilesNoLock(path);
-        }
-    }
-
-    private void PruneOtherSnapshotFilesNoLock(string keepPath)
-    {
-        // Caller holds _gate.
-        try
-        {
-            if (Directory.Exists(_snapshotCacheDirectory))
-            {
-                var keepName = Path.GetFileName(keepPath);
-                foreach (var other in Directory.GetFiles(_snapshotCacheDirectory, "snapshot-*"))
-                {
-                    var name = Path.GetFileName(other);
-                    if (!string.Equals(name, keepName, StringComparison.Ordinal) &&
-                        !string.Equals(name, Path.GetFileName(SnapshotManifestPath(keepPath)), StringComparison.Ordinal))
-                    {
-                        File.Delete(other);
-                    }
-                }
-            }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -3579,14 +3909,14 @@ internal sealed class LanguageServerWorkspace : IDisposable
         ImmutableArray<Uri> folders;
         lock (_gate)
         {
-            if (SnapshotPersistenceDisabled || _snapshot is not null)
+            if (_disposed || SnapshotPersistenceDisabled || _snapshot is not null || _folders.IsEmpty)
             {
                 return;
             }
 
             fingerprint = SnapshotFingerprint();
             path = SnapshotCachePath(fingerprint);
-            folders = _folders;
+            folders = _folders.AddRange(_libraryFolders);
             // Suppress the synchronous lazy load for this fingerprint: an in-flight
             // request would otherwise block the gate for the whole read.
             _lastSnapshotLoadFingerprintAttempt = fingerprint;
@@ -3612,12 +3942,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
 
             lock (_gate)
             {
-                if (_snapshot is null &&
+                if (!_disposed && _snapshot is null &&
                     string.Equals(fingerprint, SnapshotFingerprint(), StringComparison.Ordinal))
                 {
-                    _snapshot = loaded;
+                    ReplaceSnapshotNoLock(loaded);
                     _snapshotRestored = true;
-                    PruneOtherSnapshotFilesNoLock(path);
                     // Restored contributions make the first round fully incremental:
                     // an unchanged corpus reuses every module projection verbatim.
                     if (!loaded.Contributions.IsEmpty)
@@ -3658,8 +3987,9 @@ internal sealed class LanguageServerWorkspace : IDisposable
         _generation++;
         if (!keepStaleSnapshot)
         {
-            _snapshot = null;
+            ReplaceSnapshotNoLock(null);
             _snapshotRestored = false;
+            _environmentGeneration++;
         }
     }
 
@@ -3680,7 +4010,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
             IEnumerable<string> files;
             try
             {
-                children = Directory.EnumerateDirectories(directory).ToArray();
+                children = Directory.EnumerateDirectories(directory, "*", new EnumerationOptions
+                {
+                    AttributesToSkip = FileAttributes.ReparsePoint,
+                    IgnoreInaccessible = true,
+                }).ToArray();
                 files = Directory.EnumerateFiles(directory, "*.lua", SearchOption.TopDirectoryOnly).ToArray();
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

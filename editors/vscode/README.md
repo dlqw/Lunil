@@ -34,10 +34,11 @@ compiler, semantic analysis, and workspace index.
 ## Getting started
 
 1. Install the extension and open a folder containing `.lua` files.
-2. Lunil starts automatically for trusted workspaces. The **Lunil status item** in
-   the status bar shows the server state; click it to open the Lunil menu.
-3. Indexing runs in the background — the status item shows a live percentage and
-   **Lunil: Show Index Status** lists any failed or pending documents.
+2. Lunil starts automatically for trusted workspaces. Open a Lua editor and
+   click **Lunil** in the status bar to open the menu. Set **Lunil: Language Version**
+   if your project targets a Lua version other than the default 5.4.
+3. Indexing runs in the background. The status item shows the current phase and
+   file counts. **Lunil: Show Index Status** lists failed, pending and excluded files.
 4. Open the walkthrough with **Help → Welcome**, or browse snippets by typing a
    prefix such as `lf`, `forn`, `class`, or `--param`.
 
@@ -49,12 +50,41 @@ compiler, semantic analysis, and workspace index.
 
 | Capability | Details |
 | --- | --- |
-| Completion | Locals, globals, members after `.` and `:`, keywords, `require` module names |
+| Completion | Visible locals, globals, members, annotation tags and types, version-specific keywords, and module paths in both forms of require |
+| Signature help | Parameters and overloads for functions and methods, including nested calls |
+| Highlighting | Reads and writes of a binding in the current document |
 | Diagnostics | Syntax (`LUA1xxx`), binding (`LUA3xxx`), and type analysis (`LUA6xxx`) codes |
 | Navigation | Definition, type definition, implementation, references, symbols, call hierarchy |
 | Refactoring | Workspace rename with prepare validation |
 | Structure | Folding ranges, selection ranges, semantic tokens, breadcrumbs |
 | Annotations | `---@class`, `---@field`, `---@alias`, `---@param`, `---@return`, `---@type`, `---@generic`, `---@overload`, `---@vararg`, `---@cast` |
+
+## Editing a project
+
+In a project with Lua files under a source directory, configure the directory
+once and use short module names throughout the project.
+
+```jsonc
+{
+  "lunil.languageVersion": "5.4",
+  "lunil.require.searchPaths": ["scripts"],
+  "lunil.workspace.library": ["stubs"],
+  "lunil.analysis.exclude": ["generated/**"]
+}
+```
+
+For example, with a file at `scripts/lib/util.lua`, type `require "lib/u"` or
+`require("lib.u")`. Accepting a suggestion replaces the path inside the quotes.
+The language version applies to the entire window, including untitled buffers.
+It selects the compiler grammar, binding rules and keywords. The embedded standard
+library documentation is shared across versions. In a multi-root window, use
+distinct module names across folders. Relative library and host contract paths
+resolve from the first workspace folder.
+
+To silence a type or annotation diagnostic, select **Quick Fix** on the affected
+line. The line action inserts a Lua annotation. The workspace action updates
+`lunil.server.suppressedDiagnosticCodes` and is available when a workspace is open.
+Remove a code from the setting to restore those diagnostics without restarting.
 
 ## Host contracts
 
@@ -91,9 +121,12 @@ host.
 
 | Command | Purpose |
 | --- | --- |
-| `Lunil: Restart Language Server` | Stop and start the bundled server |
+| `Lunil: Search Everywhere (Symbols)` | Search workspace symbols by name or abbreviation |
+| `Lunil: Find Usages` | Open a list of references with file and line numbers |
+| `Lunil: Show Class Hierarchy` | Navigate base and derived classes |
+| `Lunil: Restart Language Server` | Stop and start the configured server |
 | `Lunil: Reindex Workspace` | Rebuild the workspace index on demand |
-| `Lunil: Clear Analysis Cache` | Drop the disk-backed analysis cache |
+| `Lunil: Clear Analysis Cache` | Clear cached analyses and schedule a fresh index |
 | `Lunil: Show Index Status` | Inspect failed and pending documents |
 | `Lunil: Show Virtual Host Contract` | Render the indexed host API surface |
 | `Lunil: Show Language Server Output` | Open the Lunil output channel |
