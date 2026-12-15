@@ -20,6 +20,99 @@ internal sealed class LuaGlobalSeedNodeCache
 
     private readonly ConditionalWeakTable<ImmutableDictionary<string, LuaType>, HashSet<LuaType>> _nodes = new();
 
+    // Contract records are immutable. Identity, not ContractId, determines a
+    // revision: a reloaded manifest may keep its id but change any signature.
+    private readonly ConditionalWeakTable<LuaHostAnalysisContract, Lazy<HostTypes>> _contracts = new();
+
+    internal sealed class HostTypes
+    {
+        internal ImmutableDictionary<string, LuaType> Globals { get; }
+        internal ImmutableDictionary<string, LuaType> Modules { get; }
+        private readonly Dictionary<LuaType, LuaHostFunctionContract> _functions = new(LunilReferenceEqualityComparer.Instance);
+
+        internal HostTypes(LuaHostAnalysisContract contract)
+        {
+            contract.Validate();
+            Globals = contract.CreateGlobalTypes();
+            var modules = contract.CreateModuleTypes().ToBuilder();
+            foreach (var (name, type) in Globals) Register(name, type);
+            foreach (var (name, type) in contract.Modules)
+            {
+                if (type.Kind != LuaHostTypeKind.Table) continue;
+                if (modules[name] is LuaStructuralTableType table &&
+                    FindNamespace(name) is LuaStructuralTableType members)
+                {
+                    // A declared module can have additional functions described
+                    // separately by the very same native path. Keep its own data.
+                    modules[name] = Merge(table, members);
+                }
+            }
+
+            Modules = modules.ToImmutable();
+
+            void Register(string path, LuaType type)
+            {
+                if (type is LuaFunctionType && contract.Functions.TryGetValue(path, out var function))
+                {
+                    _functions.TryAdd(type, function);
+                }
+                else if (type is LuaStructuralTableType table)
+                {
+                    foreach (var field in table.Fields) Register(path + "." + field.Name, field.ValueType);
+                }
+            }
+        }
+
+        internal LuaHostFunctionContract? Function(LuaType type) => _functions.GetValueOrDefault(type);
+
+        private LuaType? FindNamespace(string name)
+        {
+            var path = name.Split('.');
+            var value = Globals.GetValueOrDefault(path[0]);
+            for (var i = 1; i < path.Length; i++)
+            {
+                if (value is not LuaStructuralTableType table) return null;
+                value = table.Fields.FirstOrDefault(field => field.Name == path[i])?.ValueType;
+            }
+
+            return value;
+        }
+
+        private LuaStructuralTableType Merge(LuaStructuralTableType declared, LuaStructuralTableType additional)
+        {
+            var fields = declared.Fields.ToBuilder();
+            var indexes = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (var i = 0; i < fields.Count; i++)
+            {
+                if (fields[i].Name is { } name) indexes[name] = i;
+            }
+
+            foreach (var field in additional.Fields)
+            {
+                if (field.Name is null) continue;
+                var exists = indexes.TryGetValue(field.Name, out var index);
+                if (field.ValueType is LuaStructuralTableType child)
+                {
+                    var original = exists ? fields[index].ValueType as LuaStructuralTableType : null;
+                    var nested = Merge(original ?? new LuaStructuralTableType([]), child);
+                    if (nested.Fields.IsEmpty) continue;
+                    if (exists) fields[index] = fields[index] with { ValueType = nested };
+                    else fields.Add(field with { ValueType = nested });
+                }
+                else if (_functions.ContainsKey(field.ValueType))
+                {
+                    if (exists) fields[index] = field;
+                    else fields.Add(field);
+                }
+            }
+
+            return declared with { Fields = fields.ToImmutable() };
+        }
+    }
+
+    internal HostTypes GetHostTypes(LuaHostAnalysisContract contract) =>
+        _contracts.GetValue(contract, static key => new Lazy<HostTypes>(() => new HostTypes(key))).Value;
+
     internal HashSet<LuaType> GetOrCreate(ImmutableDictionary<string, LuaType> dictionary)
     {
         if (dictionary.IsEmpty)

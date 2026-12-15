@@ -11,16 +11,35 @@ public sealed record LuaWorkspaceDocument
         LunilGuard.NotNull(module);
         LunilGuard.NotNull(source);
         Module = module;
-        Source = source.SourceName is null
+        _source = source.SourceName is null
             ? new LuaSourceDocument(source.Text, CreateDefaultSourceIdentity(module))
             : source;
+        SourceIdentity = _source.SourceName!;
+        SourceLength = _source.Text.Length;
     }
 
     public LuaModuleIdentity Module { get; }
 
-    public LuaSourceDocument Source { get; }
+    private readonly LuaSourceDocument? _source;
+    private readonly Lazy<LuaSourceDocument>? _deferred;
 
-    public string SourceIdentity => Source.SourceName!;
+    internal LuaWorkspaceDocument(LuaModuleIdentity module, string identity, int length,
+        string hash, Func<LuaSourceDocument> load)
+    {
+        Module = module;
+        SourceIdentity = identity;
+        SourceLength = length;
+        KnownHash = hash;
+        _deferred = new Lazy<LuaSourceDocument>(load);
+    }
+
+    internal string? KnownHash { get; }
+
+    internal int SourceLength { get; }
+
+    public LuaSourceDocument Source => _source ?? _deferred!.Value;
+
+    public string SourceIdentity { get; }
 
     public static LuaWorkspaceDocument FromUtf8(
         string moduleName,

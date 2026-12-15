@@ -115,7 +115,7 @@ internal sealed class LuaLanguageServer : IDisposable
                 request.Parameters.TryGetProperty("query", out var query) ? query.GetString() ?? string.Empty : string.Empty,
                 request.Parameters.TryGetProperty("limit", out var limit) &&
                     limit.ValueKind == JsonValueKind.Number && limit.TryGetInt32(out var count) && count > 0
-                        ? count : int.MaxValue, cancellationToken), cancellationToken).ConfigureAwait(false),
+                        ? count : 512, cancellationToken), cancellationToken).ConfigureAwait(false),
             "textDocument/semanticTokens/full" => await _service.SemanticTokensAsync(
                 request.Parameters, delta: false, cancellationToken).ConfigureAwait(false),
             "textDocument/semanticTokens/full/delta" => await _service.SemanticTokensAsync(
@@ -472,11 +472,14 @@ internal sealed class LuaLanguageServer : IDisposable
             jsonElement.ValueKind == JsonValueKind.String ? jsonElement.GetString() : null;
         var path = lunil.TryGetProperty("hostContractPath", out var pathElement) &&
             pathElement.ValueKind == JsonValueKind.String ? pathElement.GetString() : null;
-        if (jsonElement.ValueKind != JsonValueKind.Undefined || pathElement.ValueKind != JsonValueKind.Undefined)
+        var paths = lunil.TryGetProperty("hostContractPaths", out var files) && files.ValueKind == JsonValueKind.Array
+            ? files.EnumerateArray().Where(static item => item.ValueKind == JsonValueKind.String)
+                .Select(static item => item.GetString()!).ToArray() : null;
+        if (jsonElement.ValueKind != JsonValueKind.Undefined || pathElement.ValueKind != JsonValueKind.Undefined || paths is not null)
         {
             try
             {
-                _workspace.ConfigureHostContract(json, path);
+                _workspace.ConfigureHostContract(json, path, paths);
             }
             catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException or
                 ArgumentException or InvalidOperationException or NotSupportedException)

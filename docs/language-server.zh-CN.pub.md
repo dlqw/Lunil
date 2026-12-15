@@ -60,6 +60,7 @@ persistence schema 与外部宿主定义。动态 Lua operation 保持保守，�
   "settings": {
     "lunil": {
       "hostContractPath": "/absolute/path/to/lunil-host-contract.json",
+      "hostContractPaths": [],
       "hostContractJson": "",
       "locale": "auto",
       "workspace": { "library": ["/absolute/path/to/meta-stubs"] },
@@ -76,7 +77,7 @@ persistence schema 与外部宿主定义。动态 Lua operation 保持保守，�
 
 | 设置 | 默认值 | 结果 |
 | --- | --- | --- |
-| `hostContractPath` / `hostContractJson` | 空 | 机器生成的 host contract；内联 JSON 优先。修改任一值都会重建分析域。 |
+| `hostContractPath` / `hostContractPaths` / `hostContractJson` | 空 | 服务器会合并多个绑定清单，并且会优先使用内联 JSON。具体配置请参阅[宿主绑定说明](configuring-the-language-server.zh-CN.pub.md)。 |
 | `locale` | `auto` | `auto`、`en` 或 `zh-cn`；本地化 server 自身的文本表面——hover card、signature-help 文档与进度消息，无需重启。也接受为 initialization option。（VS Code 插件还会本地化自身的菜单、状态栏与索引状态文本。） |
 | `workspace.library` | `[]` | 只读的 LuaLS 风格 `---@meta` stub 目录，描述宿主注入的 global 与 class。 |
 | `analysis.exclude` | `[]` | 使匹配的 Lua 文件不参与索引的 glob 模式。模式匹配相对 workspace 的 `/` 分隔路径；不含分隔符的模式匹配任意目录下的文件名；匹配不区分大小写。 |

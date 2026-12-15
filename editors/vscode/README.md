@@ -138,7 +138,7 @@ host.
 | `lunil.server.path` | Use a specific `lunil-language-server` build |
 | `lunil.server.trace` | LSP protocol tracing (`off`, `messages`, `verbose`) |
 | `lunil.server.suppressedDiagnosticCodes` | Suppress diagnostics by code, e.g. `["LUA6003"]` |
-| `lunil.hostContractPath` / `lunil.hostContractJson` | Host analysis contract (file or inline) |
+| `lunil.hostContractPath` / `lunil.hostContractPaths` / `lunil.hostContractJson` | C# and C++ binding manifests with declaration and implementation locations. Inline JSON overrides files. |
 
 ## Links
 

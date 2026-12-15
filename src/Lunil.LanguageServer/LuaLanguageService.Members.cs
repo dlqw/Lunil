@@ -1366,7 +1366,11 @@ internal sealed partial class LuaLanguageService
                     yield return member;
                 }
 
-                foreach (var member in CollectTypeMembers(metatable.MetatableType, visited, depth + 1))
+                // Only __index participates in field lookup. Other metamethods
+                // and private fields on the metatable are not instance members.
+                var target = metatable.MetatableType is LuaPrototypeType { UsesSelfIndex: true } self
+                    ? self : new LuaTypeRelations().FindField(metatable.MetatableType, "__index")?.ValueType;
+                foreach (var member in CollectTypeMembers(target, visited, depth + 1))
                 {
                     yield return member;
                 }
@@ -1394,19 +1398,6 @@ internal sealed partial class LuaLanguageService
                 {
                     if (field.Name is null)
                     {
-                        continue;
-                    }
-
-                    if (field.Name == "__index" &&
-                        field.ValueType.Kind is not (LuaTypeKind.Nil or LuaTypeKind.Any or LuaTypeKind.Unknown))
-                    {
-                        // Inheritance: an __index field delegates missing members to its
-                        // target table, so inherited members stay reachable.
-                        foreach (var inherited in CollectTypeMembers(field.ValueType, visited, depth + 1))
-                        {
-                            yield return inherited;
-                        }
-
                         continue;
                     }
 

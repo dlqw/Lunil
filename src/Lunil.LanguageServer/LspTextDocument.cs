@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.Text;
+using System.Security.Cryptography;
+using Lunil.Compiler;
+using Lunil.Workspace;
 using Lunil.Core.Text;
 
 namespace Lunil.LanguageServer;
@@ -20,6 +23,27 @@ internal readonly record struct LspTextChange(LspRange? Range, string Text);
 internal sealed class LspTextDocument
 {
     private string? _text;
+    private string? _contentHash;
+    private bool? _hasMetatableSyntax;
+
+    internal bool HasMetatableSyntax => _hasMetatableSyntax ??=
+        Utf8.Span.IndexOf("metatable"u8) >= 0 || Utf8.Span.IndexOf("__"u8) >= 0;
+
+
+    internal void PrepareRevision()
+    {
+        _contentHash ??= Convert.ToHexStringLower(SHA256.HashData(Utf8.Span));
+        _ = HasMetatableSyntax;
+    }
+
+    internal LuaWorkspaceDocument ToWorkspaceDocument(LuaModuleIdentity module)
+    {
+        PrepareRevision();
+
+        return new LuaWorkspaceDocument(module, Uri.AbsoluteUri, ByteLength, _contentHash!,
+            () => LuaSourceDocument.FromOwnedBytes(Utf8Array, Uri.AbsoluteUri));
+    }
+
     private byte[]? _utf8;
     private LineMap? _lineStarts;
     private long _lastAccess;
@@ -191,13 +215,10 @@ internal sealed class LspTextDocument
                 return;
             }
 
-            var bytes = File.ReadAllBytes(Uri.LocalPath);
-            if (bytes is [0xEF, 0xBB, 0xBF, .. var rest])
-            {
-                bytes = rest;
-            }
-
+            var bytes = LanguageServerWorkspace.LoadDiskDocument(Uri, Version).Utf8Array;
             _utf8 = bytes;
+            _contentHash = null;
+            _hasMetatableSyntax = null;
             Volatile.Write(ref _trimmed, false);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

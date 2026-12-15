@@ -884,7 +884,7 @@ internal sealed partial class AnalysisEngine
             }
         }
 
-        if (InferHostCall(expression, state, out var hostResult))
+        if (InferHostCall(expression, callee, state, out var hostResult))
         {
             RecordCallSite(
                 expression,

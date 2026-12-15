@@ -1,6 +1,9 @@
 using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
+using Lunil.Compiler;
 using Lunil.Core.Text;
+using Lunil.Syntax.Lexing;
+using Lunil.Syntax.Parsing;
 using Lunil.Workspace;
 
 namespace Lunil.LanguageServer;
@@ -18,7 +21,6 @@ internal sealed partial class LuaLanguageService
     {
         private readonly Dictionary<string, List<LuaWorkspaceExportSymbol>> _modules = new(StringComparer.Ordinal);
         private readonly Dictionary<string, LuaWorkspaceExportSymbol?> _unique = new(StringComparer.Ordinal);
-        private readonly Lazy<LuaWorkspaceExportSymbol[]> _search;
 
         public ExportIndex(LuaWorkspaceExportGraph graph)
         {
@@ -50,10 +52,6 @@ internal sealed partial class LuaLanguageService
                 }
             }
 
-            _search = new(() => graph.Symbols
-                .Where(static item => !item.IsExternal && item.Name.Length > 0)
-                .OrderBy(static item => item.Name, StringComparer.Ordinal)
-                .ThenBy(static item => item.ModuleName, StringComparer.Ordinal).ToArray());
         }
 
         public List<LuaWorkspaceExportSymbol> InModule(string name) =>
@@ -61,67 +59,159 @@ internal sealed partial class LuaLanguageService
 
         public LuaWorkspaceExportSymbol? Unique(string name) => _unique.GetValueOrDefault(name);
 
-        public IEnumerable<LuaWorkspaceExportSymbol> Search(string query, int limit, CancellationToken cancellationToken)
-        {
-            if (limit <= 0)
-            {
-                yield break;
-            }
+    }
 
-            // The shared order is already the tie breaker. Bound each rank by the
-            // requested result count instead of sorting all matches per keystroke.
-            List<LuaWorkspaceExportSymbol>?[] ranks = new List<LuaWorkspaceExportSymbol>?[4];
-            string? previousName = null;
-            var rank = -1;
-            foreach (var symbol in _search.Value)
+    private readonly record struct SymbolMatch(int Rank, string Name, string Module,
+        LuaWorkspaceExportSymbol? Export, HostApiIndex.Symbol? Host, MetaDeclaration? Meta = null);
+
+    private sealed record MetaDeclaration(Uri Uri, string Name, LspRange Range, bool Function);
+
+    private sealed class MetaDeclarations
+    {
+        public LuaFrontEndSession? Session { get; set; }
+        public ImmutableArray<MetaDeclaration> Members { get; set; }
+    }
+
+    private readonly ConditionalWeakTable<LspTextDocument, MetaDeclarations> _metaDeclarations = new();
+
+    // Private metatables do not normally appear in the module export graph.
+    // Parse only candidate documents, once per revision, on an explicit __ query.
+    private ImmutableArray<MetaDeclaration> Metamethods(LspTextDocument document, CancellationToken cancellationToken,
+        LuaSyntaxNode? root = null)
+    {
+        if (!document.HasMetatableSyntax) return [];
+        var entry = _metaDeclarations.GetOrCreateValue(document);
+        var frontEnd = workspace.EditorFrontEnd;
+        lock (entry)
+        {
+            if (entry.Session == frontEnd) return entry.Members;
+            root ??= frontEnd.Process(LuaSourceDocument.FromOwnedBytes(document.Utf8Array, document.Uri.AbsoluteUri),
+                LuaFrontEndStage.Syntax, cancellationToken: cancellationToken).Syntax.Root;
+            var result = ImmutableArray.CreateBuilder<MetaDeclaration>();
+            foreach (var node in root.DescendantNodes())
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (previousName != symbol.Name)
+                if (node.Kind == LuaSyntaxKind.FunctionName)
                 {
-                    previousName = symbol.Name;
-                    rank = Score(symbol.Name, query);
+                    Add(node, true);
                 }
-
-                if (rank < 0)
+                else if (node.Kind == LuaSyntaxKind.TableField)
                 {
-                    continue;
+                    Add(node, node.ChildNodes().LastOrDefault()?.Kind == LuaSyntaxKind.FunctionExpression);
                 }
-
-                var bucket = ranks[rank] ??= [];
-                if (bucket.Count < limit)
+                else if (node.Kind == LuaSyntaxKind.AssignmentStatement)
                 {
-                    bucket.Add(symbol);
-                }
+                    var rhs = node.ChildNodes().Last().ChildNodes().ToArray();
+                    var i = 0;
+                    foreach (var variable in node.ChildNodes().First().ChildNodes())
+                    {
+                        if (variable.Kind is LuaSyntaxKind.MemberAccessExpression or LuaSyntaxKind.IndexExpression)
+                        {
+                            Add(variable, i < rhs.Length && rhs[i].Kind == LuaSyntaxKind.FunctionExpression);
+                        }
 
-                if (bucket.Count == limit && (rank == 0 || query.Length == 0))
-                {
-                    break;
+                        i++;
+                    }
                 }
             }
 
-            foreach (var bucket in ranks)
-            {
-                if (bucket is null)
-                {
-                    continue;
-                }
+            entry.Session = frontEnd;
+            entry.Members = result.ToImmutable();
+            return entry.Members;
 
-                foreach (var match in bucket)
+            void Add(LuaSyntaxNode node, bool function)
+            {
+                var id = node.ChildTokens().LastOrDefault(static t => t.Kind == LuaTokenKind.Identifier);
+                if (id is null && !node.ChildTokens().Any(static t => t.Kind == LuaTokenKind.OpenBracket)) return;
+                var key = node.Kind == LuaSyntaxKind.IndexExpression ? node.ChildNodes().LastOrDefault() :
+                    node.ChildNodes().FirstOrDefault();
+                var name = id is not null ? Slice(document, id.Span) :
+                    key?.TryGetConstantString(out var text) == true ? text : null;
+                if (name?.StartsWith("__", StringComparison.Ordinal) != true) return;
+                result.Add(new(document.Uri, name, document.ToRange(id?.Span ?? key!.Span), function));
+            }
+        }
+    }
+
+    private SymbolMatch[] SearchSymbols(LuaWorkspaceCompactSnapshot? snapshot,
+        HostApiIndex? api, string query, int limit, CancellationToken cancellationToken)
+    {
+        // Maintain only the best K candidates. A one-off search never has to
+        // populate the navigation index or sort every symbol in the workspace.
+        var worstFirst = Comparer<SymbolMatch>.Create(static (a, b) =>
+        {
+            var result = b.Rank.CompareTo(a.Rank);
+            if (result != 0) return result;
+            result = string.CompareOrdinal(b.Name, a.Name);
+            return result != 0 ? result : string.CompareOrdinal(b.Module, a.Module);
+        });
+        var matches = new PriorityQueue<SymbolMatch, SymbolMatch>(worstFirst);
+        HashSet<(string Module, string Name)>? indexedMeta = null;
+        if (query.StartsWith("__", StringComparison.Ordinal))
+        {
+            indexedMeta = [];
+            foreach (var document in workspace.GetDocuments())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                foreach (var declaration in Metamethods(document, cancellationToken))
                 {
-                    yield return match;
-                    if (--limit == 0)
-                    {
-                        yield break;
-                    }
+                    var score = Score(declaration.Name, query);
+                    if (score < 0) continue;
+                    var module = workspace.GetModuleIdentity(declaration.Uri).Name;
+                    indexedMeta.Add((module, declaration.Name));
+                    Consider(new(score, declaration.Name, module, null, null, declaration));
                 }
             }
         }
 
-        private static int Score(string name, string query)
+        void Consider(SymbolMatch match)
+        {
+            if (matches.Count == limit)
+            {
+                if (worstFirst.Compare(matches.Peek(), match) >= 0) return;
+                matches.Dequeue();
+            }
+
+            matches.Enqueue(match, match);
+        }
+
+        if (snapshot is not null)
+        {
+            foreach (var symbol in snapshot.ExportGraph.Symbols)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (symbol.IsExternal || symbol.Name.Length == 0 ||
+                    indexedMeta?.Contains((symbol.ModuleName, symbol.Name)) == true) continue;
+                var rank = Score(symbol.Name, query);
+                if (rank >= 0) Consider(new(rank, symbol.Name, symbol.ModuleName, symbol, null));
+            }
+        }
+
+        if (api is not null)
+        {
+            foreach (var symbol in api.Symbols)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var rank = Score(symbol.Path, query);
+                if (rank >= 0) Consider(new(rank, symbol.Path, api.Contract.ContractId, null, symbol));
+            }
+        }
+
+        var result = new SymbolMatch[matches.Count];
+        while (matches.Count > 0)
+        {
+            var item = matches.Dequeue();
+            result[matches.Count] = item;
+        }
+
+        return result;
+
+        static int Score(string name, string query)
         {
             if (name.Equals(query, StringComparison.OrdinalIgnoreCase)) return 0;
             if (name.StartsWith(query, StringComparison.OrdinalIgnoreCase)) return 1;
             if (name.Contains(query, StringComparison.OrdinalIgnoreCase)) return 2;
+            if (query.Length > name.Length) return -1;
             var matched = 0;
             foreach (var character in name)
             {

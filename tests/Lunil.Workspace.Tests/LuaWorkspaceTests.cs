@@ -753,6 +753,24 @@ public sealed class LuaWorkspaceTests
         Assert.True(prototype.UsesSelfIndex);
     }
 
+    [Theory]
+    [InlineData("local m = require 'shared'\n", 1)]
+    [InlineData("local m = require(\n'shared')\n", 1)]
+    [InlineData("local require = function() end\nlocal m = require 'shared'\n", 0)]
+    [InlineData("-- require 'missing'\nlocal m = require 'shared'\n", 1)]
+    [InlineData("local m = require(name)\n", 1)]
+    public async Task ImportHeadersPreserveWholeFileDependencyIdentityAndSpans(string header, int count)
+    {
+        var source = header + "-- " + new string('x', 2500) + "\nreturn m";
+        var files = new[] { LuaWorkspaceDocument.FromUtf8("main", source), LuaWorkspaceDocument.FromUtf8("shared", "return {}") };
+        using var compactWorkspace = new LuaWorkspace();
+        using var fullWorkspace = new LuaWorkspace();
+        var snapshot = await compactWorkspace.AnalyzeCompactAsync(files);
+        var full = await fullWorkspace.AnalyzeAsync(files);
+        Assert.Equal(count, snapshot.Graph.Dependencies.Length);
+        Assert.Equal(full.Graph.Dependencies.ToArray(), snapshot.Graph.Dependencies.ToArray());
+    }
+
     [Fact]
     public async Task CompactDiscoveryTracksNewImportsAndPreservesBindingDiagnostics()
     {

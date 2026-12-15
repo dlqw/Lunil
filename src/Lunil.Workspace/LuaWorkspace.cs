@@ -75,6 +75,7 @@ public sealed class LuaWorkspace : IDisposable
         };
         _resolver = resolver;
         ValidateOptions(Options);
+        _contractFingerprint = Options.HostContract is { } host ? HashText(host.ToJson()) : null;
         _frontEnd = new LuaFrontEndSession(Options.Compiler);
         _diskCache = Options.DiskCacheDirectory is { } cacheDirectory
             ? new WorkspaceDiskCache(cacheDirectory, Options.MaximumDiskCacheBytes)
@@ -82,6 +83,11 @@ public sealed class LuaWorkspace : IDisposable
     }
 
     public LuaWorkspaceOptions Options { get; }
+
+    // The editor resolves lexical references against the live bound document.
+    // The portable workspace retains its full symbol index for other consumers.
+    internal bool CrossFileIndexOnly { get; init; }
+    private readonly string? _contractFingerprint;
 
     /// <summary>
     /// Canonical string pool shared by every compact snapshot this workspace builds.
@@ -111,7 +117,8 @@ public sealed class LuaWorkspace : IDisposable
         var builder = new LuaWorkspaceCompactSnapshot.StreamingBuilder(
             Options.IndexShardCount,
             Options.HostContract,
-            StringInterner);
+            StringInterner,
+            CrossFileIndexOnly);
         _analysisOnly.Value = true;
         _compactBuilder.Value = builder;
         try
@@ -420,7 +427,10 @@ public sealed class LuaWorkspace : IDisposable
             foreach (var level in dependencyLevels)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var exportSnapshot = exports.ToImmutableDictionary(StringComparer.Ordinal);
+                // The coordinator awaits every worker in a chunk before writing to
+                // exports. A level cannot depend on itself. Copying the entire map per
+                // level made a chain of requires quadratic in the number of modules.
+                var exportSnapshot = exports;
                 var chunkSize = workChunkSize;
                 for (var chunkStart = 0; chunkStart < level.Length; chunkStart += chunkSize)
                 {
@@ -757,11 +767,42 @@ public sealed class LuaWorkspace : IDisposable
         _operationGate.Dispose();
     }
 
+    // Many game modules keep all imports in a small header. Bind that prefix
+    // with the canonical compiler only when every byte occurrence is accounted
+    // for by a complete static call. Shadowing, comments, strings, dynamic calls,
+    // unfinished blocks and multiline imports fall back to the whole document.
+    private ImmutableArray<DiscoveredDependency> DiscoverHeader(
+        LuaWorkspaceDocument document, CancellationToken cancellationToken)
+    {
+        var bytes = document.Source.Text.AsSpan();
+        var last = bytes.LastIndexOf("require"u8);
+        if (last < 0) return [];
+        if (last > bytes.Length / 3 || bytes.Length < 2048) return default;
+        var newline = bytes[last..].IndexOf((byte)'\n');
+        if (newline < 0 || last + newline > bytes.Length / 2) return default;
+
+        var end = last + newline;
+        var header = _frontEnd.Process(LuaSourceDocument.FromBytes(bytes[..end], document.SourceIdentity),
+            LuaFrontEndStage.Binding, cancellationToken: cancellationToken);
+        if (!header.Diagnostics.IsEmpty) return default;
+        var dependencies = DependencyExtractor.Extract(header);
+        var position = 0;
+        foreach (var call in dependencies)
+        {
+            var delta = bytes[position..].IndexOf("require"u8);
+            if (delta < 0 || call.Kind != LuaModuleDependencyKind.Static ||
+                call.Span.Start != position + delta || call.Span.End > end) return default;
+            position = call.Span.Start + "require"u8.Length;
+        }
+
+        return position > last ? dependencies : default;
+    }
+
     private DiscoveryEntry GetDiscovery(
         LuaWorkspaceDocument document,
         CancellationToken cancellationToken)
     {
-        var contentHash = HashBytes(document.Source.Text.AsSpan());
+        var contentHash = document.KnownHash ?? HashBytes(document.Source.Text.AsSpan());
         lock (_cacheLock)
         {
             // A module whose content hash still matches its last run discovers the same
@@ -774,13 +815,13 @@ public sealed class LuaWorkspace : IDisposable
             }
         }
 
-        // DependencyExtractor only accepts calls to a global identifier spelled
-        // "require". A negative byte search proves there are no such calls. All
-        // positive matches still go through the binder, including comments, aliases
-        // and shadowed locals. Analysis will bind once on a cache miss.
-        if (_compactBuilder.Value is not null && document.Source.Text.AsSpan().IndexOf("require"u8) < 0)
+        if (_compactBuilder.Value is not null)
         {
-            return new DiscoveryEntry(document, contentHash, null, []);
+            var imports = DiscoverHeader(document, cancellationToken);
+            if (!imports.IsDefault)
+            {
+                return new DiscoveryEntry(document, contentHash, null, imports);
+            }
         }
 
         var key = HashText($"discovery-v1\n{document.Module.Name}\n{document.SourceIdentity}\n{contentHash}");
@@ -919,7 +960,7 @@ public sealed class LuaWorkspace : IDisposable
         LuaModuleStronglyConnectedComponent component,
         IReadOnlyDictionary<string, DiscoveryEntry> discoveries,
         ImmutableArray<LuaModuleDependency> dependencies,
-        ImmutableDictionary<string, ExportValue> externalExports,
+        IReadOnlyDictionary<string, ExportValue> externalExports,
         OperationMetrics operation,
         CancellationToken cancellationToken,
         ImmutableDictionary<string, LuaType>? workspaceGlobals = null,
@@ -928,7 +969,7 @@ public sealed class LuaWorkspace : IDisposable
         // Acyclic singletons are already running on a bounded component worker.
         // A host summary needs the binding model for its cache key, but ordinary
         // modules need no syntax or binding work until both cache lookups miss.
-        if (!component.IsCyclic && component.Modules.Length == 1 && Options.HostContract is null)
+        if (!component.IsCyclic && component.Modules.Length == 1 && (Options.HostContract is null || CrossFileIndexOnly))
         {
             operation.ObservePending(1);
             await operation.Scheduler.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1050,7 +1091,7 @@ public sealed class LuaWorkspace : IDisposable
         ImmutableArray<LuaModuleDependency> dependencies,
         ImmutableHashSet<string> componentNames,
         ImmutableDictionary<string, ExportValue> internalExports,
-        ImmutableDictionary<string, ExportValue> externalExports,
+        IReadOnlyDictionary<string, ExportValue> externalExports,
         int iteration,
         OperationMetrics operation,
         CancellationToken cancellationToken,
@@ -1071,7 +1112,11 @@ public sealed class LuaWorkspace : IDisposable
         var hostSummaryHash = string.Empty;
         if (Options.HostContract is { } hostContract)
         {
-            hostSummaryHash = ComputeHostSummaryHash(hostContract, discovery, dependencies);
+            // A server contract swap creates a fresh workspace and invalidates
+            // the persisted snapshot. No module needs rebinding just to re-hash it.
+            hostSummaryHash = CrossFileIndexOnly
+                ? _contractFingerprint!
+                : ComputeHostSummaryHash(hostContract, discovery, dependencies);
             keyBuilder.Append("host:").Append(hostSummaryHash).Append('\n');
         }
         foreach (var dependency in dependencies.Where(static dependency =>
@@ -1276,7 +1321,7 @@ public sealed class LuaWorkspace : IDisposable
             return false;
         }
 
-        var length = document.Source.Text.Length;
+        var length = document.SourceLength;
         if (sourceBytes > Options.MaximumSourceBytes - length)
         {
             AddDiagnostic(

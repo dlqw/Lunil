@@ -2,7 +2,7 @@
   "name": "lunil-lua",
   "displayName": "Lunil Lua",
   "description": "Lua language intelligence powered by Lunil's parser, semantic analysis, workspace index, and host contracts.",
-  "version": "0.22.1",
+  "version": "0.22.2",
   "publisher": "dlqw",
   "license": "MIT",
   "engines": {
@@ -288,6 +288,15 @@
           "scope": "window",
           "order": 5,
           "markdownDescription": "Path to a Lunil host contract. Relative paths and `${workspaceFolder}` use the first workspace folder. See **Lunil: Show Virtual Host Contract** to inspect the indexed surface."
+        },
+        "lunil.hostContractPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true,
+          "default": [],
+          "scope": "window",
+          "order": 6,
+          "markdownDescription": "Additional generated C# or C++ host contract files. Relative paths use the first workspace folder. Files reload automatically. Inline lunil.hostContractJson overrides all files."
         },
         "lunil.hostContractJson": {
           "type": "string",

@@ -49,6 +49,16 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             return null;
         }
 
+        if (HostSymbolAt(context.Analysis, context.ByteOffset) is { } host)
+        {
+            return HostHover(host, context.Analysis, context.ByteOffset);
+        }
+
+        if (await MetatableHitAsync(context, cancellationToken).ConfigureAwait(false) is { } meta)
+        {
+            return MetaHover(meta, context.Analysis);
+        }
+
         var annotationElement = FindAnnotationElementAt(context.Analysis, context.ByteOffset);
         if (annotationElement is { } element && TryBuildAnnotationHover(context.Analysis, element) is { } annotationHover)
         {
@@ -230,6 +240,16 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             }
 
             return null;
+        }
+
+        if (workspace.HostApi is { } api && HostSymbolAt(context.Analysis, context.ByteOffset) is { } host)
+        {
+            return ExternalLocation(implementation && host.Implementation is { } target ? target : api.Definition(host));
+        }
+
+        if (await MetatableHitAsync(context, cancellationToken).ConfigureAwait(false) is { } meta)
+        {
+            return Location(meta.Slot.Uri, meta.Slot.Range);
         }
 
         // Builtin stdlib members and globals navigate into the readonly library.
@@ -1168,6 +1188,20 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             return new JsonArray();
         }
 
+        if (HostSymbolAt(context.Analysis, context.ByteOffset) is { } host)
+        {
+            var includeSource = parameters.TryGetProperty("context", out var options) &&
+                options.TryGetProperty("includeDeclaration", out var flag) && flag.ValueKind == JsonValueKind.True;
+            return await HostReferencesAsync(context, host, includeSource, cancellationToken).ConfigureAwait(false);
+        }
+
+        var includeMetaDeclaration = parameters.TryGetProperty("context", out var metaOptions) &&
+            metaOptions.TryGetProperty("includeDeclaration", out var option) && option.ValueKind == JsonValueKind.True;
+        if (await MetaReferencesAsync(context, includeMetaDeclaration, cancellationToken).ConfigureAwait(false) is { } meta)
+        {
+            return meta;
+        }
+
         // A require("...") string reports every require site of that module.
         if (FindRequireAt(context.Analysis, context.ByteOffset) is { } required)
         {
@@ -1356,6 +1390,7 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             (context is null ? null : FindDeclaredSymbolAt(context.Analysis, context.ByteOffset));
         var isGlobalReference = reference?.ResolutionKind == LuaNameResolutionKind.Global;
         if (context is null || symbol is null ||
+            isGlobalReference && workspace.HostApi?.Members("")?.Contains(reference!.Name) == true ||
             symbol.Kind == LuaSymbolKind.Environment && !isGlobalReference ||
             symbol.IsReadOnly ||
             isGlobalReference && workspace.GetCurrentSnapshot() is null)
@@ -1387,6 +1422,7 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         // name through the workspace index instead of by symbol key.
         var isGlobalReference = reference?.ResolutionKind == LuaNameResolutionKind.Global;
         if (context is null || symbol is null || symbol.IsReadOnly ||
+            isGlobalReference && workspace.HostApi?.Members("")?.Contains(reference!.Name) == true ||
             symbol.Kind == LuaSymbolKind.Environment && !isGlobalReference)
         {
             return null;
@@ -1472,20 +1508,54 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
             });
         }
 
+        foreach (var meta in Metamethods(context.Analysis.Document, cancellationToken, context.Analysis.Compilation.Syntax.Root))
+        {
+            if (seenMembers.Contains(meta.Name)) continue;
+            builder.Add(new JsonObject
+            {
+                ["name"] = meta.Name,
+                ["kind"] = meta.Function ? 12 : 13,
+                ["range"] = LanguageServerWorkspace.ToJson(meta.Range),
+                ["selectionRange"] = LanguageServerWorkspace.ToJson(meta.Range),
+            });
+        }
+
         return new JsonArray(builder.ToArray());
     }
 
     public JsonNode WorkspaceSymbols(string query, int limit = int.MaxValue, CancellationToken cancellationToken = default)
     {
         var result = new JsonArray();
+        if (limit <= 0) return result;
         var snapshot = workspace.GetSnapshot();
-        if (snapshot is null)
+        var api = workspace.HostApi;
+        foreach (var match in SearchSymbols(snapshot, api, query, limit, cancellationToken))
         {
-            return result;
-        }
+            if (match.Meta is { } meta)
+            {
+                result.Add(new JsonObject
+                {
+                    ["name"] = meta.Name,
+                    ["kind"] = meta.Function ? 12 : 13,
+                    ["location"] = Location(meta.Uri, meta.Range),
+                    ["containerName"] = match.Module,
+                });
+                continue;
+            }
 
-        foreach (var symbol in Exports(snapshot).Search(query, limit, cancellationToken))
-        {
+            if (match.Host is { } native)
+            {
+                result.Add(new JsonObject
+                {
+                    ["name"] = native.Path,
+                    ["kind"] = 12,
+                    ["location"] = ExternalLocation(api!.Definition(native)),
+                    ["containerName"] = api.Contract.ContractId,
+                });
+                continue;
+            }
+
+            var symbol = match.Export!;
             cancellationToken.ThrowIfCancellationRequested();
             var uri = workspace.GetUri(symbol.ModuleName);
             if (uri is null)
@@ -2673,8 +2743,8 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
     {
         ["uri"] = source.Uri,
         ["range"] = LanguageServerWorkspace.ToJson(new LspRange(
-            new LspPosition(Math.Max(0, source.Line), Math.Max(0, source.Column)),
-            new LspPosition(Math.Max(0, source.Line), Math.Max(0, source.Column)))),
+            new LspPosition(Math.Max(0, source.Line - 1), Math.Max(0, source.Column - 1)),
+            new LspPosition(Math.Max(0, source.Line - 1), Math.Max(0, source.Column - 1)))),
     };
 
     private static JsonObject Position(LspPosition position) => new()

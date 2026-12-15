@@ -29,7 +29,10 @@ public static class LuaTypeAnalyzer
         LunilGuard.NotNull(annotations);
         LunilGuard.NotNull(environment);
         LunilGuard.NotNull(environment.ModuleTypes);
-        environment.HostContract?.Validate();
+        if (environment.HostContract is { } host)
+        {
+            _ = LuaGlobalSeedNodeCache.Process.GetHostTypes(host);
+        }
         options ??= LuaAnalysisOptions.Default;
         cancellationToken.ThrowIfCancellationRequested();
         ValidateOptions(options);

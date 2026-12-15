@@ -9,17 +9,22 @@ internal sealed partial class AnalysisEngine
 {
     private bool InferHostCall(
         LuaSyntaxNode expression,
+        LuaType callee,
         FlowState state,
         out LuaTypePack result)
     {
         result = LuaTypePack.Empty;
-        if (_environment.HostContract is not { } contract ||
-            !TryGetStaticCallPath(expression, out var path) ||
-            !contract.Functions.TryGetValue(path, out var function))
+        if (_environment.HostContract is not { } contract) return false;
+        // Namespace aliases and local function values preserve the immutable
+        // contract type's identity, even when their Lua spelling changes.
+        var function = _hostTypes?.Function(callee);
+        if (function is null && (!TryGetStaticCallPath(expression, out var direct) ||
+            !contract.Functions.TryGetValue(direct, out function)))
         {
             return false;
         }
 
+        var path = function.Path;
         var arguments = GetCallArguments(expression).ToArray();
         var argumentTypes = arguments.Select(argument => InferExpression(argument, state)).ToImmutableArray();
         var signatures = new[]

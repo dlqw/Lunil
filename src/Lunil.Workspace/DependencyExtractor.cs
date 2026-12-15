@@ -13,6 +13,7 @@ internal static class DependencyExtractor
             "A bound front-end snapshot is required.",
             nameof(snapshot));
         var references = semanticModel.References
+            .Where(static item => item.Name == "require")
             .GroupBy(static reference => reference.Span)
             .ToDictionary(static group => group.Key, static group => group.Last());
         var dependencies = ImmutableArray.CreateBuilder<DiscoveredDependency>();

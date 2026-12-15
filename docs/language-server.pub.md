@@ -67,6 +67,7 @@ object:
   "settings": {
     "lunil": {
       "hostContractPath": "/absolute/path/to/lunil-host-contract.json",
+      "hostContractPaths": [],
       "hostContractJson": "",
       "locale": "auto",
       "workspace": { "library": ["/absolute/path/to/meta-stubs"] },
@@ -83,7 +84,7 @@ object:
 
 | Setting | Default | Result |
 | --- | --- | --- |
-| `hostContractPath` / `hostContractJson` | empty | Machine-generated host contract; inline JSON takes precedence. Changing either rebuilds the analysis domain. |
+| `hostContractPath` / `hostContractPaths` / `hostContractJson` | empty | One or more binding manifests. Inline JSON takes precedence. See [native bindings](configuring-the-language-server.pub.md). |
 | `locale` | `auto` | `auto`, `en`, or `zh-cn`; localizes the server's text surfaces — hover cards, signature-help docs, and progress messages — without a restart. Also accepted as an initialization option. (The VS Code extension additionally localizes its own menu, status-bar, and index-status text.) |
 | `workspace.library` | `[]` | Read-only folders of LuaLS-style `---@meta` stubs describing host-injected globals and classes. |
 | `analysis.exclude` | `[]` | Glob patterns keeping matching Lua files out of indexing. Patterns match workspace-relative `/`-separated paths; a pattern without a separator matches the file name in any directory; matching is case-insensitive. |
