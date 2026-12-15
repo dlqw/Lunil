@@ -19,7 +19,27 @@ internal sealed partial class LuaLanguageService
         var reference = FindReference(analysis, context.ByteOffset);
         var symbol = reference?.Symbol ?? FindDeclaredSymbolAt(analysis, context.ByteOffset);
         var ranges = new Dictionary<TextSpan, bool>();
-        if (symbol is not null)
+        var meta = await MetatablesAsync(analysis, cancellationToken).ConfigureAwait(false);
+        if (HostSymbolAt(analysis, context.ByteOffset) is { } host)
+        {
+            foreach (var item in analysis.Compilation.SemanticModel.UnifiedReferences)
+            {
+                if (item.Name is not null && host.Path.EndsWith(item.Name, StringComparison.Ordinal) &&
+                    HostPath(analysis, item.Span.Start) == host.Path)
+                {
+                    ranges[item.Span] = item.Access.HasFlag(LuaReferenceAccess.Write);
+                }
+            }
+        }
+        else if (meta?.At(context.ByteOffset) is { } selected &&
+            (selected.Via is not null || selected.Slot.Name.StartsWith("__", StringComparison.Ordinal)))
+        {
+            foreach (var hit in meta.Hits)
+            {
+                if (hit.Slot == selected.Slot) ranges[hit.Span] = hit.Declaration;
+            }
+        }
+        else if (symbol is not null)
         {
             var global = reference?.ResolutionKind == LuaNameResolutionKind.Global;
             if (!global && symbol.DeclaringSpan.Length > 0)

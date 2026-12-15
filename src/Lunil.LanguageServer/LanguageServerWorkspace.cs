@@ -285,7 +285,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
     private readonly Dictionary<string, CancellationTokenSource> _pendingChanges = new(StringComparer.Ordinal);
     private string? _hostContractSource;
     private ImmutableDictionary<string, LuaType> _hostGlobals = ImmutableDictionary<string, LuaType>.Empty;
-    internal string? HostStub => _hostContract?.ToLuaStub();
+    internal string? HostStub => HostApi?.Stub;
     internal ImmutableArray<string> RequireSearchPaths => _requireSearchPaths;
     internal IEnumerable<string> TypeNames => _externalTypeDeclarations.Keys;
 
@@ -1163,33 +1163,27 @@ internal sealed class LanguageServerWorkspace : IDisposable
         ScheduleIndex($"watched-file (type {changeType})");
     }
 
-    public void ConfigureHostContract(string? json, string? path)
+    internal LuaFrontEndSession EditorFrontEnd => _frontEnd;
+
+    internal int DocumentRevision => Volatile.Read(ref _documentSetGeneration);
+
+    internal HostApiIndex? HostApi { get; private set; }
+
+    public void ConfigureHostContract(string? json, string? path, IEnumerable<string>? paths = null)
     {
-        if (string.IsNullOrWhiteSpace(json))
-        {
-            json = null;
-            if (!string.IsNullOrWhiteSpace(path))
-            {
-                var folder = Folders.FirstOrDefault();
-                var directory = folder is null ? Directory.GetCurrentDirectory() :
-                    Path.TrimEndingDirectorySeparator(ToLocalPath(folder));
-                var expanded = path.Replace("${workspaceFolder}", directory, StringComparison.Ordinal);
-                json = File.ReadAllText(Path.GetFullPath(expanded, directory));
-            }
-        }
-
-        if (_hostContractSource == json)
-        {
-            return;
-        }
-
-        var contract = json is null ? null : LuaHostAnalysisContract.ParseJson(json);
+        var folder = Folders.FirstOrDefault();
+        var directory = folder is null ? Directory.GetCurrentDirectory() : Path.TrimEndingDirectorySeparator(ToLocalPath(folder));
+        var index = HostApiIndex.Load(json, path, paths, directory, _hostContractSource, out var unchanged);
+        if (unchanged) return;
+        var contract = index?.Contract;
         var globals = contract?.CreateGlobalTypes() ?? ImmutableDictionary<string, LuaType>.Empty;
         lock (_gate)
         {
-            _hostContractSource = json;
+            HostApi = index;
+            _hostContractSource = index?.Fingerprint;
             _hostGlobals = globals;
             _hostContract = contract;
+            _environmentGeneration++;
             var previous = _workspace;
             _workspace = CreateWorkspace(contract);
             previous.Dispose();
@@ -2105,10 +2099,6 @@ internal sealed class LanguageServerWorkspace : IDisposable
             excludedSnapshot = [.. _excludedFiles.Keys];
         }
 
-        // Reload trimmed closed documents in parallel so the source pass below does not
-        // serialize on disk reads, and mark the whole corpus as recently used.
-        EnsureDocumentsLoaded(documentSnapshot);
-
         // Excluded files exist at runtime but sit outside the corpus: requires that name
         // them resolve untyped instead of reporting an unresolved module.
         var externallyProvidedModules = excludedSnapshot
@@ -2117,17 +2107,14 @@ internal sealed class LanguageServerWorkspace : IDisposable
             .Select(uri => GetModuleIdentity(uri).Name)
             .ToImmutableHashSet(StringComparer.Ordinal);
 
-        // Building workspace documents copies every source body; doing that under
-        // the gate held the message loop hostage for the whole corpus on large
-        // workspaces. References are read outside; the document-set guard below
-        // discards the result if the corpus changed meanwhile. The canonical byte
-        // arrays are wrapped without copying — a rebuild must not duplicate the
-        // whole corpus on multi-hundred-megabyte workspaces.
-        var documents = documentSnapshot
-            .Select(document => new LuaWorkspaceDocument(
-                GetModuleIdentity(document.Uri),
-                LuaSourceDocument.FromOwnedBytes(document.Utf8Array, document.Uri.AbsoluteUri)))
-            .ToImmutableArray();
+        // A document instance denotes an immutable revision. Only a cache miss
+        // needs the bytes of an evicted file. The file watcher replaces revisions.
+        var documents = ImmutableArray.CreateBuilder<LuaWorkspaceDocument>(documentSnapshot.Length);
+        foreach (var document in documentSnapshot)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            documents.Add(document.ToWorkspaceDocument(GetModuleIdentity(document.Uri)));
+        }
 
         // Wait for the startup snapshot prefetch (bounded): its restored contributions
         // make an unchanged corpus's first round fully incremental, and waiting here —
@@ -2213,7 +2200,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
         var signatureWatch = System.Diagnostics.Stopwatch.StartNew();
         var signature = BuildClassMemberSignature(snapshot) +
             "\n#libraryGlobals\n" + librarySignature +
-            "\n#moduleTypes\n" + BuildModuleTypesHash(snapshot).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            "\n#moduleTypes\n" + BuildModuleTypesHash(snapshot, out var moduleTypes).ToString(System.Globalization.CultureInfo.InvariantCulture);
         signatureWatch.Stop();
         if (signatureWatch.ElapsedMilliseconds > 500)
         {
@@ -2237,6 +2224,8 @@ internal sealed class LanguageServerWorkspace : IDisposable
             {
                 var previousSnapshotWasNull = _snapshot is null;
                 ReplaceSnapshotNoLock(snapshot);
+                _moduleTypes = moduleTypes;
+                _moduleTypesSnapshot = snapshot;
                 _snapshotGeneration = generation;
                 _snapshotRestored = false;
                 _libraryGlobals = libraryGlobals;
@@ -2905,8 +2894,12 @@ internal sealed class LanguageServerWorkspace : IDisposable
     /// when a required module's exported type changes — not only when class members do.
     /// Reads only the immutable snapshot; safe with or without <see cref="_gate"/>.
     /// </summary>
-    private static ulong BuildModuleTypesHash(LuaWorkspaceCompactSnapshot snapshot)
+    private static ulong BuildModuleTypesHash(LuaWorkspaceCompactSnapshot snapshot,
+        out ImmutableDictionary<string, LuaType> moduleTypes)
     {
+        // Collect the root types in this same pass, outside the workspace lock.
+        // The first interactive query then has no full export scan to perform.
+        var builder = ImmutableDictionary.CreateBuilder<string, LuaType>(StringComparer.Ordinal);
         unchecked
         {
             var hash = 1469598103934665603UL;
@@ -2917,6 +2910,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
                     continue;
                 }
 
+                builder.TryAdd(symbol.ModuleName, symbol.Type);
                 foreach (var character in symbol.ModuleName)
                 {
                     hash = (hash ^ character) * 1099511628211UL;
@@ -2931,6 +2925,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 hash = (hash ^ '\n') * 1099511628211UL;
             }
 
+            moduleTypes = builder.ToImmutable();
             return hash;
         }
     }
@@ -3146,6 +3141,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
             new ParallelOptions { MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount / 2) },
             pair =>
             {
+                pair.Value.PrepareRevision();
                 results[pair.Key] = ScanTypeDeclarations(pair.Value.Utf8.Span, pair.Value.Uri.AbsoluteUri);
                 var completed = Interlocked.Increment(ref scannedCount);
                 if (completed % CorpusProgressInterval == 0 || completed == documents.Length)
@@ -3577,8 +3573,9 @@ internal sealed class LanguageServerWorkspace : IDisposable
             _documentSetGeneration++;
             // A snapshot restored from disk describes exactly this corpus (the
             // fingerprint matched), so the merge keeps it until a fresh round stores.
+            // The declaration scan immediately consumes these bytes. Trimming
+            // before that scan evicts files only to read them again.
             InvalidateIndexNoLock(keepStaleSnapshot: _snapshotRestored);
-            TrimClosedDocumentsOverBudget();
         }
 
         ScanAllTypeDeclarations();
@@ -3595,7 +3592,10 @@ internal sealed class LanguageServerWorkspace : IDisposable
         var total = 0L;
         foreach (var document in _documents.Values)
         {
-            total += document.ByteLength;
+            if (!document.IsTrimmed)
+            {
+                total += document.ByteLength;
+            }
         }
 
         if (total <= MaximumDocumentResidencyBytes)
@@ -3714,7 +3714,11 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 _ = ProgressReported?.Invoke(progress);
             }
         }),
-    });
+        MaximumModuleCount = 262_144,
+    })
+    {
+        CrossFileIndexOnly = true,
+    };
 
     /// <summary>
     /// The directory holding the persisted navigation snapshots. One file per workspace
@@ -4064,7 +4068,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
     /// the string path (matching the previous <see cref="File.ReadAllText"/> behavior);
     /// everything else — the overwhelming case for Lua sources — stays byte-only.
     /// </summary>
-    private static LspTextDocument LoadDiskDocument(Uri uri, int version)
+    internal static LspTextDocument LoadDiskDocument(Uri uri, int version)
     {
         var bytes = File.ReadAllBytes(ToLocalPath(uri));
         return bytes is [0xFF, 0xFE, ..] or [0xFE, 0xFF, ..]

@@ -32,7 +32,7 @@ Stub 中的 global 会参与每一次分析，因此 `Game.Player.Move()` 之类
 成员补全与 signature hover，而不是退化为 `any`。声明的 `---@class` 类型加入 workspace 声明图（类型名
 导航与继承），`require` 也可以解析 library 目录内的 module。修改 stub 后运行 **Lunil: Reindex
 Workspace** 无需重启即可生效。这是手写、社区格式的路径；机器生成的 host contract 使用
-`lunil.hostContractPath` / `lunil.hostContractJson` 代替。
+`lunil.hostContractPath` / `lunil.hostContractPaths` / `lunil.hostContractJson` 代替。
 
 ## 3. 让生成数据远离索引
 
@@ -101,6 +101,50 @@ MiB、上限 512 MiB–1 GiB；合计不超过可用内存四分之一）。未�
 
 预算本身无需配置，会自动适配。需要显式控制预算的宿主请改为嵌入 `LuaWorkspace`，使用
 [LuaWorkspace options](large-workspaces.zh-CN.pub.md)。
+
+## 7. 大型项目中的宿主绑定和元表
+
+如果项目通过 C# 和 C++ 注入了函数，我们可以先让绑定生成器导出 JSON 清单，再把清单的路径写入 VS Code 的设置文件。服务器会先读取 `lunil.hostContractPath`，然后按顺序读取 `lunil.hostContractPaths` 中列出的文件。相对路径将会基于工作区的第一个文件夹解析。每个文件只会被加载一次。如果用户已经设置了非空的 `lunil.hostContractJson`，服务器就只会使用这份内联清单。
+
+每个全局变量或模块都应该由一份清单声明。服务器会合并同一路径下兼容的函数重载，并且会使用第一次声明的源码位置。下面的两段配置分别给出了工作区设置和 `Bindings/native.json` 的内容。
+
+```json
+{
+  "lunil.hostContractPaths": ["Bindings/managed.json", "Bindings/native.json"]
+}
+```
+
+```json
+{
+  "schemaVersion": 1,
+  "contractId": "native",
+  "functions": {
+    "engine.spawn": {
+      "path": "engine.spawn",
+      "documentation": "Create an entity.",
+      "parameters": [{ "name": "kind", "type": { "kind": "String" } }],
+      "source": {
+        "uri": "../include/entity.hpp", "line": 20, "column": 5,
+        "implementationUri": "../src/entity.cpp",
+        "implementationLine": 84, "implementationColumn": 5
+      }
+    }
+  }
+}
+```
+
+源码路径将会基于清单所在的目录解析。行号和列号都从 1 开始，列号按 UTF-16 代码单元计数。对于 C# 接口，我们可以把声明路径和实现路径都指向 `.cs` 文件。编辑器允许清单省略空集合。[宿主契约生成器](external-host-analysis.zh-CN.pub.md)会生成完整的清单。VS Code 会自动重新加载发生变化的文件。如果某个文件解析失败，服务器将会继续使用上一组有效的清单。
+
+我们可以在 `local spawn = engine.spawn` 中选择函数名，然后使用“转到定义”打开头文件，或者使用“转到实现”打开实现文件。如果清单没有提供源码位置，服务器将会打开虚拟的 Lua 声明文件。因为服务器不会执行项目里的宿主代码，所以仅在运行时注册的接口仍然需要由项目提供声明。
+
+至于元表，我们可以把光标放到运算符、调用的左括号或成员名上，再执行跳转。对于通过 `__index` 表继承的成员，编辑器会打开实际的字段定义。如果 `__index` 是一个函数，编辑器会打开该函数。在运算符对应的元方法上查找引用时，结果也会包含隐式调用。工作区符号搜索中的 `__` 查询还会列出私有的元方法声明。对于运行时选择的表和动态生成的键，静态分析可能无法确定唯一的目标。
+
+我们可以在仓库根目录运行以下两组性能测试。测试程序会报告首次索引和交互请求的耗时，还会记录搜索符号和修改单个文件时的性能以及进程的内存占用。
+
+```powershell
+dotnet run --project benchmarks/Lunil.LanguageServer.Scale -c Release -- --profile=1m
+dotnet run --project benchmarks/Lunil.LanguageServer.Scale -c Release -- --profile=10m
+```
 
 ## 预期结果
 

@@ -2172,6 +2172,7 @@ public sealed class LuaWorkspaceCompactSnapshot
 
     internal sealed class StreamingBuilder
     {
+        private readonly bool _crossFileOnly;
         private readonly int _shardCount;
         private readonly LuaHostAnalysisContract? _hostContract;
         private readonly LuaWorkspaceStringInterner? _interner;
@@ -2199,8 +2200,10 @@ public sealed class LuaWorkspaceCompactSnapshot
         public StreamingBuilder(
             int shardCount,
             LuaHostAnalysisContract? hostContract,
-            LuaWorkspaceStringInterner? interner = null)
+            LuaWorkspaceStringInterner? interner = null,
+            bool crossFileOnly = false)
         {
+            _crossFileOnly = crossFileOnly;
             _shardCount = shardCount;
             _hostContract = hostContract;
             _interner = interner;
@@ -2259,7 +2262,7 @@ public sealed class LuaWorkspaceCompactSnapshot
             var symbolsStart = _symbols.Count;
             var edgesStart = _edges.Count;
             var callsStart = _rawCalls.Count;
-            var projection = WorkspaceSymbolGraphBuilder.Build([module], _hostContract);
+            var projection = WorkspaceSymbolGraphBuilder.Build([module], _hostContract, localProjection: true);
             // Fresh projections emit their own string instances; interning routes them
             // onto the canonical instances older snapshots and indexes already share,
             // so a rebuild cannot strand a second copy of the same keys and names.
@@ -2648,19 +2651,36 @@ public sealed class LuaWorkspaceCompactSnapshot
         private void AddReferences(LuaWorkspaceModuleResult module, int moduleIndex)
         {
             var model = module.Compilation.SemanticModel;
-            var functionsById = model.Functions.ToDictionary(static function => function.Id);
-            var containingFunctions = model.UnifiedReferences
-                .Where(static reference => reference.LexicalReference is not null)
-                .GroupBy(static reference => reference.Span)
-                .ToDictionary(
-                    static group => group.Key,
-                    static group => group.First().ContainingFunctionId);
-            var functionKeys = functionsById.ToDictionary(
-                static pair => pair.Key,
-                pair => model.GetFunctionKey(pair.Value, module.Identity).Value);
+            // Unified references already contain the lexical span and owner.
+            // Avoid a per-file dictionary containing every occurrence. The public
+            // index still follows model.References order, including synthetic sites.
+            var containingFunctions = new Dictionary<TextSpan, int>();
+            foreach (var item in model.UnifiedReferences)
+            {
+                if (item.LexicalReference is { } lexical &&
+                    (!_crossFileOnly || lexical.ResolutionKind == LuaNameResolutionKind.Global))
+                {
+                    containingFunctions.TryAdd(item.Span, item.ContainingFunctionId);
+                }
+            }
+
+            var owners = model.Functions.ToDictionary(static function => function.Id);
+            var functionKeys = new Dictionary<int, int>();
             foreach (var reference in model.References)
             {
+                if (_crossFileOnly && reference.ResolutionKind != LuaNameResolutionKind.Global)
+                {
+                    continue;
+                }
+
                 var containingFunctionId = containingFunctions.GetValueOrDefault(reference.Span);
+                if (!functionKeys.TryGetValue(containingFunctionId, out var ownerKey))
+                {
+                    var owner = owners[containingFunctionId];
+                    ownerKey = _strings.GetOrAdd(model.GetFunctionKey(owner, module.Identity).Value);
+                    functionKeys.Add(containingFunctionId, ownerKey);
+                }
+
                 var target = reference.Symbol.Kind == LuaSymbolKind.Environment
                     ? null
                     : model.GetSymbolKey(reference.Symbol, module.Identity).Value;
@@ -2676,7 +2696,7 @@ public sealed class LuaWorkspaceCompactSnapshot
                     moduleIndex,
                     reference.Span,
                     containingFunctionId,
-                    _strings.GetOrAdd(functionKeys[containingFunctionId]),
+                    ownerKey,
                     _strings.GetOrAdd(reference.Name, out var name),
                     reference.IsWrite,
                     reference.ResolutionKind,

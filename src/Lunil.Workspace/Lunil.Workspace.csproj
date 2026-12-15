@@ -10,6 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="lunil-language-server" />
     <ProjectReference Include="..\Lunil.Analysis\Lunil.Analysis.csproj" />
     <ProjectReference Include="..\Lunil.Compiler\Lunil.Compiler.csproj" />
     <ProjectReference Include="..\Lunil.Core\Lunil.Core.csproj" />

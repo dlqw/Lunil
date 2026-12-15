@@ -923,19 +923,15 @@ internal sealed partial class AnalysisEngine
             _hostGlobalTypes,
         ];
 
+        _globalTypes.SeedHost(_hostGlobalTypes);
         foreach (var pair in _environment.BuiltinGlobals)
         {
-            _globalTypes.Set(pair.Key, pair.Value);
+            if (!_hostGlobalTypes.ContainsKey(pair.Key)) _globalTypes.Set(pair.Key, pair.Value);
         }
 
         foreach (var pair in _environment.ExternalGlobals)
         {
-            _globalTypes.Set(pair.Key, pair.Value);
-        }
-
-        foreach (var pair in _hostGlobalTypes)
-        {
-            _globalTypes.Set(pair.Key, pair.Value);
+            if (!_hostGlobalTypes.ContainsKey(pair.Key)) _globalTypes.Set(pair.Key, pair.Value);
         }
 
         SetGlobalType("type", new LuaFunctionType(

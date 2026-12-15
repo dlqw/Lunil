@@ -26,7 +26,8 @@ internal static class WorkspaceSymbolGraphBuilder
     public static (LuaWorkspaceExportGraph Exports, LuaWorkspaceModuleCallBindings Calls,
         ImmutableDictionary<string, ImmutableArray<LuaWorkspaceExportSymbol>> ModuleSymbols) Build(
         ImmutableArray<LuaWorkspaceModuleResult> modules,
-        LuaHostAnalysisContract? hostContract)
+        LuaHostAnalysisContract? hostContract,
+        bool localProjection = false)
     {
         var symbols = new List<LuaWorkspaceExportSymbol>();
         var edges = new List<LuaWorkspaceExportEdge>();
@@ -35,7 +36,34 @@ internal static class WorkspaceSymbolGraphBuilder
             symbols.AddRange(BuildModuleSymbols(module));
         }
 
-        AddHostSymbols(hostContract, symbols);
+        // The compact builder merges external exports once at the end. Each
+        // file only needs host facts for edges it can actually emit. Imported
+        // module calls are resolved against the complete graph during the merge.
+        if (localProjection && hostContract is not null)
+        {
+            var analysis = modules[0].Compilation.Analysis;
+            var functions = ImmutableDictionary.CreateBuilder<string, LuaHostFunctionContract>(StringComparer.Ordinal);
+            void Include(string? path)
+            {
+                if (path is not null && hostContract.Functions.TryGetValue(path, out var function))
+                {
+                    functions[path] = function;
+                }
+            }
+
+            foreach (var effect in analysis.HostEffects) Include(effect.FunctionPath);
+            foreach (var callback in analysis.CallbackRegistrations) Include(callback.UnsubscribeFunction);
+            foreach (var access in analysis.PersistenceAccesses) Include(access.MigrationFunction);
+            AddHostSymbols(hostContract with
+            {
+                Functions = functions.ToImmutable(),
+                Modules = hostContract.Modules.Clear(),
+            }, symbols);
+        }
+        else
+        {
+            AddHostSymbols(hostContract, symbols);
+        }
         var lookup = symbols
             .GroupBy(static symbol => (symbol.ModuleName, symbol.Path, symbol.IsExternal))
             .ToDictionary(static group => group.Key, static group => group.First());
@@ -177,6 +205,7 @@ internal static class WorkspaceSymbolGraphBuilder
 
         foreach (var module in contract.Modules.OrderBy(static item => item.Key, StringComparer.Ordinal))
         {
+            var start = destination.Count;
             AddTypeSymbols(
                 module.Key,
                 LuaHostAnalysisContract.ToLuaType(module.Value),
@@ -191,13 +220,9 @@ internal static class WorkspaceSymbolGraphBuilder
                 contract.ContractId);
 
             var prefix = module.Key + ".";
-            foreach (var function in contract.Functions.Values.Where(function =>
-                         function.Path.StartsWith(prefix, StringComparison.Ordinal)))
+            for (var index = start; index < destination.Count; index++)
             {
-                var modulePath = function.Path[prefix.Length..];
-                var index = destination.FindIndex(symbol =>
-                    symbol.IsExternal && symbol.ModuleName == module.Key && symbol.Path == modulePath);
-                if (index >= 0)
+                if (contract.Functions.TryGetValue(prefix + destination[index].Path, out var function))
                 {
                     destination[index] = destination[index] with
                     {
@@ -406,7 +431,7 @@ internal static class WorkspaceSymbolGraphBuilder
                 }
 
                 var hostModule = "$host:" + hostContract.ContractId;
-                var target = exports.Find(hostModule, effect.FunctionPath);
+                var target = exportLookup.GetValueOrDefault((true, hostModule, effect.FunctionPath));
                 calls.Add(new LuaWorkspaceModuleCallBinding(
                     module.Identity.Name,
                     effect.Span,

@@ -95,7 +95,10 @@ class LunilClientController implements vscode.Disposable {
   private readonly status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
   private readonly hostDocuments = new HostDocumentProvider(
     'lunil-host:/contract.lua',
-    '-- No external host contract symbols are indexed.\n');
+    async () => {
+      const result = await this.request('lunil/virtualHostDocument') as HostDocument | undefined;
+      return result?.text ?? '-- No external host contract symbols are indexed.\n';
+    });
   private readonly builtinDocuments = new BuiltinDocumentProvider(
     (name: string) => this.fetchBuiltinSource(name));
   /** One watcher for the controller lifetime; restarting the server must not stack duplicates. */
@@ -105,6 +108,8 @@ class LunilClientController implements vscode.Disposable {
   private readonly clientSubscriptions: vscode.Disposable[] = [];
   private lifecycle = Promise.resolve();
   private sentSettings = '';
+  private hostWatchers: vscode.Disposable[] = [];
+  private hostReloadTimer: NodeJS.Timeout | undefined;
   private restartTimer: NodeJS.Timeout | undefined;
   private stableTimer: NodeJS.Timeout | undefined;
   private restartAttempts = 0;
@@ -124,6 +129,7 @@ class LunilClientController implements vscode.Disposable {
       this.status,
       this.watcher,
       vscode.window.onDidChangeActiveTextEditor(() => this.updateVisibility()),
+      this.hostDocuments,
       vscode.workspace.registerTextDocumentContentProvider('lunil-host', this.hostDocuments),
       vscode.workspace.registerTextDocumentContentProvider('lunil-builtin', this.builtinDocuments),
       vscode.commands.registerCommand('lunil.restartServer', () => this.restart()),
@@ -172,6 +178,7 @@ class LunilClientController implements vscode.Disposable {
   private detachClient(): void {
     this.client = undefined;
     this.sentSettings = '';
+    this.clearHostWatchers();
     for (const disposable of this.clientSubscriptions.splice(0)) {
       disposable.dispose();
     }
@@ -230,6 +237,7 @@ class LunilClientController implements vscode.Disposable {
           }
         }
       };
+      this.watchHostContracts(configuration);
       const settings = configurationObject(configuration);
       this.sentSettings = JSON.stringify(settings);
       const clientOptions: LanguageClientOptions = {
@@ -790,9 +798,41 @@ class LunilClientController implements vscode.Disposable {
     }
   }
 
+  private clearHostWatchers(): void {
+    clearTimeout(this.hostReloadTimer);
+    for (const watcher of this.hostWatchers.splice(0)) watcher.dispose();
+  }
+
+  private watchHostContracts(configuration: vscode.WorkspaceConfiguration): void {
+    this.clearHostWatchers();
+    if (configuration.get<string>('hostContractJson', '').trim()) return;
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const files = [configuration.get<string>('hostContractPath', ''),
+      ...configuration.get<string[]>('hostContractPaths', [])];
+    const reload = () => {
+      clearTimeout(this.hostReloadTimer);
+      this.hostReloadTimer = setTimeout(() => {
+        if (!this.client || this.disposed) return;
+        this.sentSettings = '';
+        void this.syncSettings(this.client).catch(error => this.logError('host contract', error));
+      }, 200);
+    };
+    for (const entry of new Set(files)) {
+      if (typeof entry !== 'string' || !entry.trim() || (!root && !path.isAbsolute(entry))) continue;
+      const file = path.resolve(root ?? '', entry.replaceAll('${workspaceFolder}', root ?? ''));
+      const watcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(path.dirname(file), path.basename(file)));
+      this.hostWatchers.push(watcher, watcher.onDidCreate(reload), watcher.onDidChange(reload), watcher.onDidDelete(reload));
+    }
+  }
+
   private configurationChanged(event: vscode.ConfigurationChangeEvent): void {
     if (!event.affectsConfiguration('lunil')) {
       return;
+    }
+    if (event.affectsConfiguration('lunil.hostContractPath') ||
+        event.affectsConfiguration('lunil.hostContractPaths') || event.affectsConfiguration('lunil.hostContractJson')) {
+      this.watchHostContracts(vscode.workspace.getConfiguration('lunil'));
     }
     if (event.affectsConfiguration('lunil.server.path') ||
         event.affectsConfiguration('lunil.server.gcHeapHardLimitPercent')) {
@@ -819,6 +859,7 @@ class LunilClientController implements vscode.Disposable {
     this.sentSettings = serialized;
     try {
       await client.sendNotification('workspace/didChangeConfiguration', { settings: { lunil: settings } });
+      this.hostDocuments.invalidate();
     } catch (error) {
       if (this.client === client && this.sentSettings === serialized) this.sentSettings = '';
       throw error;
@@ -1144,24 +1185,29 @@ function statusIcon(kind: ServerState, text: string): string {
   return `${icon} Lunil${text === 'ready' ? '' : `: ${text}`}`;
 }
 
-class HostDocumentProvider implements vscode.TextDocumentContentProvider {
-  private readonly documentUri: string;
-  private content: string;
+class HostDocumentProvider implements vscode.TextDocumentContentProvider, vscode.Disposable {
+  private content: string | undefined;
   private readonly changed = new vscode.EventEmitter<vscode.Uri>();
   public readonly onDidChange = this.changed.event;
 
-  public constructor(documentUri: string, initialContent = '') {
-    this.documentUri = documentUri;
-    this.content = initialContent;
+  public constructor(private readonly documentUri: string, private readonly load: () => Promise<string>) {}
+
+  public provideTextDocumentContent(): string | Thenable<string> {
+    return this.content ?? this.load();
   }
 
-  public provideTextDocumentContent(): string {
-    return this.content;
+  public invalidate(): void {
+    this.content = undefined;
+    this.changed.fire(vscode.Uri.parse(this.documentUri));
   }
 
   public update(content: string): void {
     this.content = content;
     this.changed.fire(vscode.Uri.parse(this.documentUri));
+  }
+
+  public dispose(): void {
+    this.changed.dispose();
   }
 }
 
@@ -1248,6 +1294,7 @@ function configurationObject(configuration: vscode.WorkspaceConfiguration): Reco
   return {
     locale: resolveLocaleTag(),
     languageVersion: configuration.get<string>('languageVersion', '5.4'),
+    hostContractPaths: configuration.get<string[]>('hostContractPaths', []),
     hostContractPath: configuration.get<string>('hostContractPath', ''),
     hostContractJson: configuration.get<string>('hostContractJson', ''),
     workspace: {

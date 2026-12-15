@@ -129,7 +129,7 @@ internal sealed partial class LuaLanguageService
         var modules = snapshot is null
             ? workspace.GetModuleUris().Keys
             : snapshot.Modules.Select(static module => module.Identity.Name);
-        foreach (var name in modules)
+        foreach (var name in modules.Concat(workspace.HostApi?.Contract.Modules.Keys ?? []))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (name == context.Analysis.Module.Name || name.Contains(':', StringComparison.Ordinal))
@@ -276,7 +276,10 @@ internal sealed partial class LuaLanguageService
 
         if (index > 0 && tokens[index].Kind is LuaTokenKind.Dot or LuaTokenKind.Colon)
         {
-            return MemberCompletion(analysis, tokens[index - 1], tokens[index], cancellationToken);
+            var prefix = Slice(analysis.Document, TextSpan.FromBounds(tokens[index].Span.End, context.ByteOffset)).Trim();
+            var meta = await MetatablesAsync(analysis, cancellationToken).ConfigureAwait(false);
+            return MemberCompletion(analysis, tokens[index - 1], tokens[index], prefix,
+                meta?.Receiver(tokens[index - 1].Span.End), cancellationToken);
         }
 
         var items = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
@@ -288,13 +291,25 @@ internal sealed partial class LuaLanguageService
         }
 
         var snapshot = workspace.GetSnapshot();
+        var filter = index + 1 < tokens.Length && tokens[index + 1].Kind == LuaTokenKind.Identifier &&
+            tokens[index + 1].Span.Start <= context.ByteOffset
+            ? Slice(analysis.Document, TextSpan.FromBounds(tokens[index + 1].Span.Start, context.ByteOffset)) : "";
+        var rootApi = workspace.HostApi;
+        var roots = rootApi?.Members("");
+        var limited = roots is { Count: > 256 };
+        var added = 0;
         foreach (var (name, type) in workspace.KnownGlobals.Concat(snapshot?.Globals ?? ImmutableDictionary<string, LuaType>.Empty))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!items.ContainsKey(name) && IdentifierRegex().IsMatch(name))
             {
+                var isHost = roots?.Contains(name) == true;
+                if (isHost && limited && (added >= 256 || !name.StartsWith(filter, StringComparison.OrdinalIgnoreCase))) continue;
+                var detail = isHost && rootApi!.Members(name) is { } children
+                    ? FormattableString.Invariant($"namespace ({children.Count} members)") : DisplayType(type);
                 items.Add(name, CompletionItem(name, type is LuaFunctionType or LuaOverloadType ? 3 : 6,
-                    DisplayType(type) ?? type.Kind.ToString(), "1" + name));
+                    detail ?? type.Kind.ToString(), "1" + name));
+                if (isHost) added++;
             }
         }
 
@@ -303,14 +318,18 @@ internal sealed partial class LuaLanguageService
             items.TryAdd(keyword, CompletionItem(keyword, 14, "Lua keyword", "2" + keyword));
         }
 
-        return CompletionList(items.Values, snapshot is null);
+        return CompletionList(items.Values, limited || snapshot is null);
     }
 
     private JsonObject MemberCompletion(LanguageDocumentAnalysis analysis, LuaSyntaxToken receiverToken,
-        LuaSyntaxToken separator, CancellationToken cancellationToken)
+        LuaSyntaxToken separator, string prefix, MetaValue? receiverValue, CancellationToken cancellationToken)
     {
         var snapshot = workspace.GetSnapshot();
         var methodsOnly = separator.Kind == LuaTokenKind.Colon;
+        var api = workspace.HostApi;
+        var hostPath = api is null ? null : HostPath(analysis, receiverToken.Span.Start);
+        var hostMembers = hostPath is null ? null : api?.Members(hostPath);
+        var incomplete = false;
         var items = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
         var receiver = ServiceCaches.Get(analysis).ReferenceAt(receiverToken.Span.Start, startsHere: true);
         if (receiver?.Span != receiverToken.Span) receiver = null;
@@ -337,6 +356,13 @@ internal sealed partial class LuaLanguageService
 
         void Add(string name, LuaType? member)
         {
+            if (hostMembers is { Count: > 256 } && (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+                items.Count >= 256))
+            {
+                incomplete = true;
+                return;
+            }
+
             var function = member is LuaFunctionType or LuaOverloadType or LuaCallableType;
             if ((methodsOnly && !function) || !IdentifierRegex().IsMatch(name) || KeywordsFor(analysis).Contains(name) ||
                 items.ContainsKey(name))
@@ -346,6 +372,11 @@ internal sealed partial class LuaLanguageService
 
             items.Add(name, CompletionItem(name, function ? methodsOnly ? 2 : 3 : 5,
                 DisplayType(member) ?? "unknown", (function ? "0" : "1") + name));
+        }
+
+        if (receiverValue?.Meta is not null)
+        {
+            foreach (var field in receiverValue.VisibleFields()) Add(field.Name, field.Value.Type);
         }
 
         if (snapshot is not null)
@@ -379,12 +410,46 @@ internal sealed partial class LuaLanguageService
             }
         }
 
+        if (!methodsOnly && prefix.StartsWith("__", StringComparison.Ordinal))
+        {
+            foreach (var hook in MetamethodNames(analysis))
+            {
+                if (hook.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    items.TryAdd(hook, CompletionItem(hook, 5, "Lua metamethod", "2" + hook));
+                }
+            }
+        }
+
+        if (hostMembers is not null)
+        {
+            foreach (var name in hostMembers)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (hostMembers.Count > 256 && items.Count >= 256)
+                {
+                    incomplete = true;
+                    break;
+                }
+
+                if (hostMembers.Count > 256 && !name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    incomplete = true;
+                    continue;
+                }
+
+                var host = api!.Find(hostPath + "." + name);
+                Add(name, host?.Signature);
+                if (host?.Documentation is { } doc && items.TryGetValue(name, out var item)) item["documentation"] = doc;
+            }
+        }
+
         foreach (var (name, member) in CollectTypeMembers(type))
         {
             Add(name, member);
         }
 
-        return CompletionList(items.Values, snapshot is null);
+        return CompletionList(items.Values, incomplete || snapshot is null);
     }
 
     public async Task<JsonNode?> SignatureHelpAsync(JsonElement parameters, CancellationToken cancellationToken)
@@ -463,6 +528,19 @@ internal sealed partial class LuaLanguageService
         {
             type = workspace.TryGetKnownGlobalType(name, out var known) ? known : FindExpressionType(analysis, span);
             docs = Builtin.FindDoc(name);
+        }
+
+        if (HostSymbolAt(analysis, span.Start) is { } host)
+        {
+            type = host.Signature;
+            docs = host.Documentation;
+        }
+
+        else if (await MetatablesAsync(analysis, cancellationToken).ConfigureAwait(false) is { } bindings &&
+            bindings.At(span.Start) is { } hit && hit.Slot.Value.Type is LuaFunctionType metaFunction)
+        {
+            type = hit.Via == "__call" && !metaFunction.Parameters.IsEmpty
+                ? metaFunction with { Parameters = metaFunction.Parameters.RemoveAt(0) } : metaFunction;
         }
 
         ImmutableArray<LuaFunctionType> signatures = type switch

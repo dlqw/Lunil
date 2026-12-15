@@ -35,7 +35,7 @@ member completion, and signature hovers instead of degrading to `any`. Declared 
 join the workspace declaration map (type-name navigation and inheritance), and `require` can
 resolve modules inside library folders. Editing a stub and running **Lunil: Reindex Workspace**
 picks up the changes without a restart. This is the hand-written, community-format path; machine-
-generated host contracts use `lunil.hostContractPath` / `lunil.hostContractJson` instead.
+generated host contracts use `lunil.hostContractPath` / `lunil.hostContractPaths` / `lunil.hostContractJson` instead.
 
 ## 3. Keep generated data out of indexing
 
@@ -115,6 +115,50 @@ the floors; large machines gain headroom for huge workspaces.
 There is nothing to configure for the budgets themselves; the values adapt automatically. Hosts
 that embed `LuaWorkspace` and need explicit control use [LuaWorkspace options](large-workspaces.pub.md)
 instead.
+
+## 7. Large projects with native bindings
+
+Set `lunil.hostContractPaths` to the JSON manifests from your C# or C++ binding generator. The existing `lunil.hostContractPath` loads first. A nonempty `lunil.hostContractJson` overrides all files. Relative manifest paths use the first workspace folder. Duplicate file paths load once. Assign each global or module to one owner. Repeated function paths merge compatible overloads, using the first declaration as the navigation target.
+
+The two examples show the workspace settings and a schema 1 manifest for `Bindings/native.json`. Positions start at 1 and columns count UTF-16 code units. Relative source paths use the manifest directory. Absolute file URIs and editor-specific URI schemes also work.
+
+```json
+{
+  "lunil.hostContractPaths": ["Bindings/managed.json", "Bindings/native.json"]
+}
+```
+
+```json
+{
+  "schemaVersion": 1,
+  "contractId": "native",
+  "functions": {
+    "engine.spawn": {
+      "path": "engine.spawn",
+      "documentation": "Create an entity.",
+      "parameters": [{ "name": "kind", "type": { "kind": "String" } }],
+      "source": {
+        "uri": "../include/entity.hpp", "line": 20, "column": 5,
+        "implementationUri": "../src/entity.cpp",
+        "implementationLine": 84, "implementationColumn": 5
+      }
+    }
+  }
+}
+```
+
+For C# use a `.cs` file for either location. The editor accepts omitted empty collections in these files. The portable [host contract builder](external-host-analysis.pub.md) generates the complete schema. VS Code reloads changes automatically. A malformed file leaves the previous complete index active.
+
+On `local spawn = engine.spawn`, use Go to Definition on the function to open the declaration or Go to Implementation to open its body. A function without a source mapping opens the virtual Lua stub. The server reads binding metadata without running C#, C++ or Lua. Supply generated declarations for runtime-only APIs.
+
+For a Lua table with a statically known metatable, go to the operator token, the call parenthesis or the member name. An inherited member opens the target field of the `__index` table. A function-valued lookup opens the handler. Find References on a handler includes implicit operator uses. Search for `__` in workspace symbols to find private declarations. Branch-dependent tables, dynamic loaders and computed keys may have no unique static destination.
+
+Run the scale profiles from the repository root with a Release build. Each reports cold indexing, interactive latency, a symbol search, an edit, and memory in bytes. Compare on the same machine with the same profile.
+
+```powershell
+dotnet run --project benchmarks/Lunil.LanguageServer.Scale -c Release -- --profile=1m
+dotnet run --project benchmarks/Lunil.LanguageServer.Scale -c Release -- --profile=10m
+```
 
 ## Expected result
 

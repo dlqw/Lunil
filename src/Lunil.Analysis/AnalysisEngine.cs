@@ -15,6 +15,7 @@ internal sealed partial class AnalysisEngine
     private readonly LuaSemanticModel _semantics;
     private readonly LuaAnnotationDocument _annotations;
     private readonly LuaAnalysisEnvironment _environment;
+    private readonly LuaGlobalSeedNodeCache.HostTypes? _hostTypes;
     private readonly ImmutableDictionary<string, LuaType> _hostGlobalTypes;
     private readonly ImmutableDictionary<string, LuaType> _hostModuleTypes;
     private readonly AnnotationTypeEnvironment _types;
@@ -94,9 +95,10 @@ internal sealed partial class AnalysisEngine
         _semantics = semantics;
         _annotations = annotations;
         _environment = environment;
-        _hostGlobalTypes = environment.HostContract?.CreateGlobalTypes() ??
+        _hostTypes = environment.HostContract is { } contract ? globalSeedNodeCache.GetHostTypes(contract) : null;
+        _hostGlobalTypes = _hostTypes?.Globals ??
             ImmutableDictionary<string, LuaType>.Empty.WithComparers(StringComparer.Ordinal);
-        _hostModuleTypes = environment.HostContract?.CreateModuleTypes() ??
+        _hostModuleTypes = _hostTypes?.Modules ??
             ImmutableDictionary<string, LuaType>.Empty.WithComparers(StringComparer.Ordinal);
         _types = types;
         _relations = types.Relations;
@@ -229,7 +231,13 @@ internal sealed partial class AnalysisEngine
         private readonly Dictionary<string, List<(int Version, LuaType Type)>> _entries =
             new(StringComparer.Ordinal);
 
+        private ImmutableDictionary<string, LuaType> _host = ImmutableDictionary<string, LuaType>.Empty;
+
         public int Version { get; private set; }
+
+        // The host map is immutable and precedes every flow state. Only
+        // writes need a per-analysis version history.
+        public void SeedHost(ImmutableDictionary<string, LuaType> host) => _host = host;
 
         public void Set(string name, LuaType type)
         {
@@ -247,8 +255,7 @@ internal sealed partial class AnalysisEngine
         {
             if (!_entries.TryGetValue(name, out var history))
             {
-                type = null!;
-                return false;
+                return _host.TryGetValue(name, out type!);
             }
 
             // Histories are appended in ascending version order; find the newest
@@ -272,8 +279,7 @@ internal sealed partial class AnalysisEngine
 
             if (index < 0)
             {
-                type = null!;
-                return false;
+                return _host.TryGetValue(name, out type!);
             }
 
             type = history[index].Type;
@@ -288,12 +294,19 @@ internal sealed partial class AnalysisEngine
                 return true;
             }
 
-            type = null!;
-            return false;
+            return _host.TryGetValue(name, out type!);
         }
 
         public IEnumerable<string> EnumerateNames(int version)
         {
+            foreach (var name in _host.Keys)
+            {
+                if (!_entries.TryGetValue(name, out var history) || history[0].Version > version)
+                {
+                    yield return name;
+                }
+            }
+
             foreach (var pair in _entries)
             {
                 if (pair.Value[0].Version <= version)
