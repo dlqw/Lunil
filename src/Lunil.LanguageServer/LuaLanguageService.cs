@@ -279,8 +279,7 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
         }
 
         var snapshot = workspace.GetSnapshot();
-        var call = snapshot?.CallBindings.Edges.FirstOrDefault(edge =>
-            edge.SourceModuleName == context.Analysis.Module.Name && Contains(edge.Span, context.ByteOffset));
+        var call = snapshot is null ? null : FindCall(snapshot, context.Analysis.Module.Name, context.ByteOffset);
         if (call is not null)
         {
             var external = implementation ? call.ExternalImplementation : call.ExternalDefinition;
@@ -291,7 +290,9 @@ internal sealed partial class LuaLanguageService(LanguageServerWorkspace workspa
 
             if (call.TargetSymbolKey is { } targetKey)
             {
-                var target = snapshot!.ExportGraph.Symbols.FirstOrDefault(symbol => symbol.Key == targetKey);
+                var target = Exports(snapshot!).InModule(call.RequestedModuleName)
+                    .FirstOrDefault(symbol => symbol.Key == targetKey)
+                    ?? snapshot!.ExportGraph.Symbols.FirstOrDefault(symbol => symbol.Key == targetKey);
                 if (target is not null && workspace.GetUri(target.ModuleName) is { } targetUri &&
                     workspace.TryGetDocument(targetUri, out var targetDocument))
                 {

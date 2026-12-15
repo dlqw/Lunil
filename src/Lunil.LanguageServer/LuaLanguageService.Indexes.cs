@@ -10,55 +10,79 @@ namespace Lunil.LanguageServer;
 
 internal sealed partial class LuaLanguageService
 {
-    // Readers finishing work against an old snapshot may continue to use its lookups.
-    // When the last reader leaves, the service must not keep the old corpus alive.
-    private readonly ConditionalWeakTable<LuaWorkspaceExportGraph, Lazy<ExportIndex>> _exportIndexes = new();
+    // Both compact workspace builders order modules, exports and call edges by
+    // ordinal module name. Snapshot serialization preserves this ordering.
+    private static int ModuleStart<T>(ImmutableArray<T> items, string name, Func<T, string> module)
+    {
+        var lo = 0;
+        var hi = items.Length;
+        while (lo < hi)
+        {
+            var mid = lo + ((hi - lo) >> 1);
+            if (string.CompareOrdinal(module(items[mid]), name) < 0) lo = mid + 1;
+            else hi = mid;
+        }
+
+        return lo;
+    }
+
+    private static LuaWorkspaceModuleCallBinding? FindCall(LuaWorkspaceCompactSnapshot snapshot,
+        string moduleName, int offset)
+    {
+        var calls = snapshot.CallBindings.Edges;
+        for (var i = ModuleStart(calls, moduleName, static item => item.SourceModuleName); i < calls.Length; i++)
+        {
+            var call = calls[i];
+            if (call.SourceModuleName != moduleName || call.Span.Start > offset) break;
+            if (Contains(call.Span, offset)) return call;
+        }
+
+        return null;
+    }
+
+    private readonly ConditionalWeakTable<LuaWorkspaceExportGraph, ExportIndex> _exportIndexes = new();
 
     private ExportIndex Exports(LuaWorkspaceCompactSnapshot snapshot) =>
-        _exportIndexes.GetValue(snapshot.ExportGraph, static source => new(() => new ExportIndex(source))).Value;
+        _exportIndexes.GetValue(snapshot.ExportGraph, static source => new ExportIndex(source));
 
     private sealed class ExportIndex
     {
-        private readonly Dictionary<string, List<LuaWorkspaceExportSymbol>> _modules = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, LuaWorkspaceExportSymbol?> _unique = new(StringComparer.Ordinal);
+        private readonly ImmutableArray<LuaWorkspaceExportSymbol> _symbols;
+        private readonly Lazy<Dictionary<string, LuaWorkspaceExportSymbol?>> _unique;
 
         public ExportIndex(LuaWorkspaceExportGraph graph)
         {
-            foreach (var symbol in graph.Symbols)
-            {
-                if (symbol.IsExternal)
-                {
-                    continue;
-                }
-
-                if (!_modules.TryGetValue(symbol.ModuleName, out var exports))
-                {
-                    _modules.Add(symbol.ModuleName, exports = []);
-                }
-
-                exports.Add(symbol);
-                var path = symbol.Path;
-                if (path.Length == 0)
-                {
-                    continue;
-                }
-
-                // A dynamic lookup can only use an unambiguous final path segment.
-                var start = path.LastIndexOf('.') + 1;
-                var name = path.AsSpan(start).SequenceEqual(symbol.Name) ? symbol.Name : path[start..];
-                if (!_unique.TryAdd(name, symbol))
-                {
-                    _unique[name] = null;
-                }
-            }
-
+            _symbols = graph.Symbols;
+            _unique = new(BuildUnique);
         }
 
-        public List<LuaWorkspaceExportSymbol> InModule(string name) =>
-            _modules.TryGetValue(name, out var exports) ? exports : [];
+        // Only a dynamic receiver needs a workspace-wide uniqueness check.
+        private Dictionary<string, LuaWorkspaceExportSymbol?> BuildUnique()
+        {
+            var result = new Dictionary<string, LuaWorkspaceExportSymbol?>(StringComparer.Ordinal);
+            foreach (var symbol in _symbols)
+            {
+                var path = symbol.Path;
+                if (symbol.IsExternal || path.Length == 0) continue;
+                var start = path.LastIndexOf('.') + 1;
+                var name = path.AsSpan(start).SequenceEqual(symbol.Name) ? symbol.Name : path[start..];
+                if (!result.TryAdd(name, symbol)) result[name] = null;
+            }
 
-        public LuaWorkspaceExportSymbol? Unique(string name) => _unique.GetValueOrDefault(name);
+            return result;
+        }
 
+        public IEnumerable<LuaWorkspaceExportSymbol> InModule(string name)
+        {
+            for (var i = ModuleStart(_symbols, name, static item => item.ModuleName); i < _symbols.Length; i++)
+            {
+                var symbol = _symbols[i];
+                if (symbol.ModuleName != name) yield break;
+                if (!symbol.IsExternal) yield return symbol;
+            }
+        }
+
+        public LuaWorkspaceExportSymbol? Unique(string name) => _unique.Value.GetValueOrDefault(name);
     }
 
     private readonly record struct SymbolMatch(int Rank, string Name, string Module,

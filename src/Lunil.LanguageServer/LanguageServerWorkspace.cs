@@ -2200,7 +2200,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
         var signatureWatch = System.Diagnostics.Stopwatch.StartNew();
         var signature = BuildClassMemberSignature(snapshot) +
             "\n#libraryGlobals\n" + librarySignature +
-            "\n#moduleTypes\n" + BuildModuleTypesHash(snapshot).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            "\n#moduleTypes\n" + BuildModuleTypesHash(snapshot, out var moduleTypes).ToString(System.Globalization.CultureInfo.InvariantCulture);
         signatureWatch.Stop();
         if (signatureWatch.ElapsedMilliseconds > 500)
         {
@@ -2224,6 +2224,8 @@ internal sealed class LanguageServerWorkspace : IDisposable
             {
                 var previousSnapshotWasNull = _snapshot is null;
                 ReplaceSnapshotNoLock(snapshot);
+                _moduleTypes = moduleTypes;
+                _moduleTypesSnapshot = snapshot;
                 _snapshotGeneration = generation;
                 _snapshotRestored = false;
                 _libraryGlobals = libraryGlobals;
@@ -2892,8 +2894,12 @@ internal sealed class LanguageServerWorkspace : IDisposable
     /// when a required module's exported type changes — not only when class members do.
     /// Reads only the immutable snapshot; safe with or without <see cref="_gate"/>.
     /// </summary>
-    private static ulong BuildModuleTypesHash(LuaWorkspaceCompactSnapshot snapshot)
+    private static ulong BuildModuleTypesHash(LuaWorkspaceCompactSnapshot snapshot,
+        out ImmutableDictionary<string, LuaType> moduleTypes)
     {
+        // Collect the root types in this same pass, outside the workspace lock.
+        // The first interactive query then has no full export scan to perform.
+        var builder = ImmutableDictionary.CreateBuilder<string, LuaType>(StringComparer.Ordinal);
         unchecked
         {
             var hash = 1469598103934665603UL;
@@ -2904,6 +2910,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
                     continue;
                 }
 
+                builder.TryAdd(symbol.ModuleName, symbol.Type);
                 foreach (var character in symbol.ModuleName)
                 {
                     hash = (hash ^ character) * 1099511628211UL;
@@ -2918,6 +2925,7 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 hash = (hash ^ '\n') * 1099511628211UL;
             }
 
+            moduleTypes = builder.ToImmutable();
             return hash;
         }
     }

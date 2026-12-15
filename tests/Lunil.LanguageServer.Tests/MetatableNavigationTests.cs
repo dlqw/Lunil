@@ -162,6 +162,52 @@ public sealed class MetatableNavigationTests
     }
 
     [Fact]
+    public async Task AliasedBuiltinsAndMultipleReturnExpressionsPreserveHandlerLocations()
+    {
+        using var workspace = new LanguageServerWorkspace();
+        workspace.Initialize([]);
+        workspace.Open(Document, 1, """
+            local attach = setmetatable
+            local mt = { __metatable = false,
+                         __eq = function(a,b) return true end,
+                         __add = function(a,b) return a end }
+            local x = attach({}, mt)
+            return getmetatable(x), x + x, x == 1
+            """);
+        var service = new LuaLanguageService(workspace);
+        Assert.Equal(1, Line(await service.DefinitionAsync(At(5, 9), false, CancellationToken.None)));
+        Assert.Equal(3, Line(await service.DefinitionAsync(At(5, 26), false, CancellationToken.None)));
+        Assert.Null(await service.DefinitionAsync(At(5, 33), false, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DelegatedMethodReferencesFollowIntermediateModuleExports()
+    {
+        using var workspace = new LanguageServerWorkspace();
+        workspace.Initialize([]);
+        workspace.Open(Document, 1, """
+            local methods = {}
+            function methods:run() end
+            return setmetatable({}, { __index = methods })
+            """);
+        workspace.Open(new Uri("file:///src/wrapper.lua"), 1, "local m = require('test')\nreturn m");
+        var consumer = new Uri("file:///src/consumer.lua");
+        workspace.Open(consumer, 1, "local obj = require('wrapper')\nobj:run()");
+        await workspace.WaitForWorkspaceSettledAsync();
+        var service = new LuaLanguageService(workspace);
+        var request = JsonSerializer.SerializeToElement(new
+        {
+            textDocument = new { uri = consumer.AbsoluteUri },
+            position = new { line = 1, character = 5 },
+        });
+        var target = await service.DefinitionAsync(request, true, CancellationToken.None);
+        Assert.Equal(Document.AbsoluteUri, target!["uri"]!.GetValue<string>());
+        Assert.Equal(1, Line(target));
+        var references = await service.ReferencesAsync(At(1, 18), CancellationToken.None);
+        Assert.Contains(references!.AsArray(), item => item!["uri"]!.GetValue<string>() == consumer.AbsoluteUri);
+    }
+
+    [Fact]
     public async Task InheritanceCyclesAndShadowedSetmetatableDoNotCreateFalseTargets()
     {
         using var workspace = new LanguageServerWorkspace();

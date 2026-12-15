@@ -54,6 +54,7 @@ internal sealed partial class LuaLanguageService
         internal MetaValue? Returns { get; set; }
         internal LuaType? Type { get; init; }
         internal bool Function { get; init; }
+        internal string? Builtin { get; init; }
         internal MetaSlot? Raw(string name) => Fields.GetValueOrDefault(name);
         internal MetaSlot? Hook(string name) => Meta?.Raw(name);
 
@@ -91,6 +92,7 @@ internal sealed partial class LuaLanguageService
         private readonly LuaGrammarFeatures _features;
         private bool TableLength => LuaVersionFeatureTable.Get(_analysis.Compilation.LanguageVersion).HasRawLength;
         private readonly List<MetaHit> _hits = [];
+        private readonly HashSet<MetaValue> _delegates = [];
         private MetaValue? _self;
         private MetaValue? _returnValue;
         private int _depth;
@@ -121,6 +123,8 @@ internal sealed partial class LuaLanguageService
         }
 
         internal MetaValue? Export => _returnValue;
+        internal bool IsDelegated(MetaSlot slot) =>
+            _delegates.Any(table => ReferenceEquals(table.Raw(slot.Name), slot));
         internal IReadOnlyList<MetaHit> Hits => _hits;
         internal MetaValue? Receiver(int end) => _valuesByEnd.GetValueOrDefault(end);
         internal MetaHit? At(int offset) => _hits.FirstOrDefault(hit =>
@@ -134,7 +138,11 @@ internal sealed partial class LuaLanguageService
             var reference = _cache.ReferenceAt(token.Span.Start, startsHere: true);
             if (reference is null || reference.ResolutionKind == LuaNameResolutionKind.Global)
             {
-                return _globals.GetValueOrDefault(Text(token.Span));
+                var name = Text(token.Span);
+                if (_globals.TryGetValue(name, out var assigned)) return assigned;
+                return name is "setmetatable" or "getmetatable" or "rawget" or "rawset" or
+                    "tostring" or "pairs" or "ipairs" or "require"
+                    ? new MetaValue { Builtin = name, Function = true } : null;
             }
 
             return _locals.GetValueOrDefault(reference.Symbol.Id) ?? (reference.Name == "self" ? _self : null);
@@ -167,6 +175,7 @@ internal sealed partial class LuaLanguageService
 
             var slot = new MetaSlot(name, _analysis.Document.Uri, span, _analysis.Document.ToRange(span), value);
             table.Fields[name] = slot;
+            if (name is "__index" or "__newindex" && !value.Function) _delegates.Add(value);
             _hits.Add(new MetaHit(span, slot, null, Declaration: true));
         }
 
@@ -253,8 +262,18 @@ internal sealed partial class LuaLanguageService
                 case LuaSyntaxKind.IndexExpression:
                     return Access(node);
                 case LuaSyntaxKind.ReturnStatement:
-                    var expression = node.ChildNodes().FirstOrDefault()?.ChildNodes().FirstOrDefault();
-                    _returnValue = Visit(expression);
+                    // Lua imports the first result, but all expressions can invoke handlers.
+                    var expressions = node.ChildNodes().FirstOrDefault()?.ChildNodes();
+                    if (expressions is not null)
+                    {
+                        var first = true;
+                        foreach (var expression in expressions)
+                        {
+                            var result = Visit(expression);
+                            if (first) _returnValue = result;
+                            first = false;
+                        }
+                    }
                     return null;
                 case LuaSyntaxKind.CallExpression:
                 case LuaSyntaxKind.MethodCallExpression:
@@ -291,7 +310,8 @@ internal sealed partial class LuaLanguageService
                     if (LuaVersionFeatureTable.Get(_analysis.Compilation.LanguageVersion).HasToBeClosedProtocol &&
                         value?.Hook("__close") is { } close)
                     {
-                        foreach (var attr in variable.DescendantTokens().Where(t => Text(t.Span) == "close"))
+                        foreach (var attr in variable.DescendantTokens().Where(t =>
+                            t.Span.Start > token.Span.Start && Text(t.Span) == "close"))
                         {
                             _hits.Add(new MetaHit(attr.Span, close, "__close"));
                         }
@@ -381,9 +401,7 @@ internal sealed partial class LuaLanguageService
             var callee = call.IsMethodCall ? Access(node) : Visit(call.Callee.Node);
             var args = call.Arguments.Select(arg => Visit(arg.Node)).ToArray();
             var first = args.FirstOrDefault();
-            var builtin = call.Callee.Kind == LuaSyntaxKind.IdentifierExpression &&
-                _cache.ReferenceAt(call.Callee.Span.Start, startsHere: true) is { ResolutionKind: LuaNameResolutionKind.Global } global
-                ? global.Name : null;
+            var builtin = callee?.Builtin;
             switch (builtin)
             {
                 case "require" when call.Arguments.Length == 1 && call.Arguments[0].TryGetConstantString(out var module):
@@ -392,7 +410,13 @@ internal sealed partial class LuaLanguageService
                     first.Meta = args[1];
                     return first;
                 case "getmetatable":
-                    return first?.Hook("__metatable")?.Value ?? first?.Meta;
+                    if (first?.Hook("__metatable") is { } protection)
+                    {
+                        _hits.Add(new MetaHit(call.Callee.Span, protection, "__metatable"));
+                        return protection.Value;
+                    }
+
+                    return first?.Meta;
                 case "rawget":
                 case "rawset":
                     if (first is not null && args.Length >= 2 && call.Arguments[1].TryGetConstantString(out var key))
@@ -468,7 +492,10 @@ internal sealed partial class LuaLanguageService
                 LuaTokenKind.LessThanOrEqual or LuaTokenKind.GreaterThanOrEqual => "__le",
                 _ => null,
             };
-            if (name is null || name == "__eq" && ReferenceEquals(left, right)) return Unknown(node);
+            if (name is null || name == "__eq" && (ReferenceEquals(left, right) ||
+                node.ChildNodes().Any(static n => n.Kind is LuaSyntaxKind.NumericLiteralExpression or
+                    LuaSyntaxKind.StringLiteralExpression or LuaSyntaxKind.NilLiteralExpression or
+                    LuaSyntaxKind.TrueLiteralExpression or LuaSyntaxKind.FalseLiteralExpression))) return Unknown(node);
             var slot = left?.Hook(name) ?? right?.Hook(name);
             if (name == "__le" && !_features.SupportsLocalAttributes) slot ??= right?.Hook("__lt") ?? left?.Hook("__lt");
             if (slot is null) return Unknown(node);
@@ -496,6 +523,8 @@ internal sealed partial class LuaLanguageService
         }
 
         var visited = new Dictionary<string, MetaValue?>(StringComparer.Ordinal);
+        var dependencies = workspace.GetSnapshot()?.Graph.Nodes ?? [];
+        var reachesMetatable = new Dictionary<string, bool>(StringComparer.Ordinal);
         var result = await BuildAsync(analysis, 0, false).ConfigureAwait(false);
         lock (cache)
         {
@@ -507,6 +536,30 @@ internal sealed partial class LuaLanguageService
         }
 
         return result;
+
+        // A forwarding module may contain only a require and a return. Follow
+        // the compact dependency graph before requesting any additional ASTs.
+        bool HasMetatableDependency(string module, int depth)
+        {
+            if (depth >= 32 || dependencies.IsEmpty) return false;
+            if (reachesMetatable.TryGetValue(module, out var known)) return known;
+            cancellationToken.ThrowIfCancellationRequested();
+            reachesMetatable[module] = false;
+            var i = ModuleStart(dependencies, module, static item => item.Identity.Name);
+            if (i >= dependencies.Length || dependencies[i].Identity.Name != module) return false;
+            foreach (var edge in dependencies[i].Dependencies)
+            {
+                if (edge.Target is not { } target) continue;
+                if ((workspace.GetUri(target.Name) is { } uri && workspace.TryGetDocument(uri, out var doc) &&
+                    doc.HasMetatableSyntax) || HasMetatableDependency(target.Name, depth + 1))
+                {
+                    reachesMetatable[module] = true;
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         async ValueTask<MetatableBindings?> BuildAsync(LanguageDocumentAnalysis source, int depth, bool needed)
         {
@@ -524,7 +577,8 @@ internal sealed partial class LuaLanguageService
                     if (!visited.TryGetValue(module, out var value))
                     {
                         if (workspace.GetUri(module) is not { } uri || !workspace.TryGetDocument(uri, out var doc) ||
-                            (!relevant && !doc.HasMetatableSyntax && (!needed || call.AliasSymbol is not null))) continue;
+                            (!relevant && !doc.HasMetatableSyntax && (!needed || call.AliasSymbol is not null) &&
+                                !HasMetatableDependency(module, depth + 1))) continue;
                         var target = await workspace.GetAnalysisAsync(uri, cancellationToken).ConfigureAwait(false);
                         if (target is null) continue;
                         var dependency = await BuildAsync(target, depth + 1, true).ConfigureAwait(false);
@@ -566,7 +620,7 @@ internal sealed partial class LuaLanguageService
         if (selected is null) return null;
         var slot = selected.Slot;
         if (selected.Via is null && !slot.Name.StartsWith("__", StringComparison.Ordinal) &&
-            !model!.Hits.Any(item => item.Via is not null && item.Slot == slot)) return null;
+            !model!.IsDelegated(slot) && !model.Hits.Any(item => item.Via is not null && item.Slot == slot)) return null;
 
         var locations = ImmutableArray.CreateBuilder<JsonObject>();
         if (includeSource) locations.Add(Location(slot.Uri, slot.Range));
