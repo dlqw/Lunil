@@ -13,11 +13,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Include isolated runners in restore. The targets below build them with the explicit configuration. -->
-    <ProjectReference Include="..\Lunil.NeoLua.Harness\Lunil.NeoLua.Harness.csproj" ReferenceOutputAssembly="false" PrivateAssets="all"
-                      BuildReference="false" />
-    <ProjectReference Include="..\Lunil.UniLua.Harness\Lunil.UniLua.Harness.csproj" ReferenceOutputAssembly="false" PrivateAssets="all"
-                      BuildReference="false" />
     <ProjectReference Include="..\..\src\Lunil.CodeGen.Cil\Lunil.CodeGen.Cil.csproj" />
     <ProjectReference Include="..\..\src\Lunil.Core\Lunil.Core.csproj" />
     <ProjectReference Include="..\..\src\Lunil.Runtime\Lunil.Runtime.csproj" />
