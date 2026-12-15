@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
@@ -33,6 +34,7 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
     private readonly TextWriter _errorOutput;
     private readonly object _errorGate = new();
     private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private ArrayBufferWriter<byte> _outputBuffer = new(4096);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _requests = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonNode?>> _outbound = new(StringComparer.Ordinal);
     private readonly object _inflightGate = new();
@@ -45,7 +47,7 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
 
     public JsonRpcConnection(Stream input, Stream output, TextWriter? errorOutput = null)
     {
-        _input = input;
+        _input = new BufferedStream(input, 16 * 1024);
         _output = output;
         _errorOutput = errorOutput ?? Console.Error;
     }
@@ -62,27 +64,24 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
                 break;
             }
 
-            if (System.Environment.GetEnvironmentVariable("LUNIL_DEBUG_MSG") == "1")
-            {
-                using var dbg = JsonDocument.Parse(payload);
-                var root = dbg.RootElement;
-                var method = root.TryGetProperty("method", out var m) ? m.GetString() : "<response>";
-                Console.Error.WriteLine($"DBG recv {method} at {DateTime.UtcNow:HH:mm:ss.fff}");
-            }
-
-            if (TryHandleResponse(payload))
-            {
-                continue;
-            }
-
             JsonRpcRequest request;
             try
             {
-                request = Parse(payload);
+                using var document = JsonDocument.Parse(payload);
+                var root = document.RootElement;
+                if (root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("method", out _) &&
+                    root.TryGetProperty("id", out var responseId) &&
+                    responseId.ValueKind is JsonValueKind.String or JsonValueKind.Number)
+                {
+                    HandleResponse(root, responseId);
+                    continue;
+                }
+
+                request = Parse(root);
             }
             catch (Exception exception) when (exception is JsonException or InvalidDataException)
             {
-                await SendErrorAsync(null, -32700, exception.Message, null, cancellationToken)
+                await SendErrorAsync(null, exception is JsonException ? -32700 : -32600, exception.Message, null, cancellationToken)
                     .ConfigureAwait(false);
                 continue;
             }
@@ -358,12 +357,10 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
         return payload;
     }
 
-    private static JsonRpcRequest Parse(byte[] payload)
+    private static JsonRpcRequest Parse(JsonElement root)
     {
-        using var document = JsonDocument.Parse(payload);
-        var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object ||
-            !root.TryGetProperty("jsonrpc", out var version) || version.GetString() != "2.0" ||
+            !root.TryGetProperty("jsonrpc", out var version) || version.ValueKind != JsonValueKind.String || version.GetString() != "2.0" ||
             !root.TryGetProperty("method", out var methodElement) || methodElement.ValueKind != JsonValueKind.String)
         {
             throw new InvalidDataException("Invalid JSON-RPC 2.0 message.");
@@ -375,34 +372,12 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
         JsonElement? id = root.TryGetProperty("id", out var idElement) && idElement.ValueKind != JsonValueKind.Null
             ? idElement.Clone()
             : null;
+        if (id is { ValueKind: not (JsonValueKind.Number or JsonValueKind.String) })
+        {
+            throw new InvalidDataException("Invalid JSON-RPC id.");
+        }
+
         return new JsonRpcRequest(methodElement.GetString()!, parameters, id);
-    }
-
-    private bool TryHandleResponse(byte[] payload)
-    {
-        JsonDocument document;
-        try
-        {
-            document = JsonDocument.Parse(payload);
-        }
-        catch (JsonException)
-        {
-            // Malformed payloads are not responses; let the main loop parse them so
-            // the client receives a -32700 parse error instead of the server dying.
-            return false;
-        }
-
-        using (document)
-        {
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object || root.TryGetProperty("method", out _) ||
-                !root.TryGetProperty("id", out var id))
-            {
-                return false;
-            }
-
-            return HandleResponse(root, id);
-        }
     }
 
     private bool HandleResponse(JsonElement root, JsonElement id)
@@ -414,8 +389,10 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
 
         if (root.TryGetProperty("error", out var error))
         {
-            var code = error.TryGetProperty("code", out var codeElement) ? codeElement.GetInt32() : -32603;
-            var message = error.TryGetProperty("message", out var messageElement)
+            var code = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("code", out var codeElement) &&
+                codeElement.ValueKind == JsonValueKind.Number && codeElement.TryGetInt32(out var number) ? number : -32603;
+            var message = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out var messageElement) &&
+                messageElement.ValueKind == JsonValueKind.String
                 ? messageElement.GetString() ?? "JSON-RPC request failed."
                 : "JSON-RPC request failed.";
             completion.TrySetException(new JsonRpcException(code, message));
@@ -433,6 +410,7 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
     private void CancelRequest(JsonElement parameters)
     {
         if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("id", out var id) &&
+            id.ValueKind is JsonValueKind.String or JsonValueKind.Number &&
             _requests.TryGetValue(GetIdKey(id), out var source))
         {
             try
@@ -504,23 +482,32 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
 
     private async Task SendPayloadAsync(Action<Utf8JsonWriter> write, CancellationToken cancellationToken)
     {
-        using var buffer = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            write(writer);
-        }
-
-        var header = Encoding.ASCII.GetBytes($"Content-Length: {buffer.Length}\r\n\r\n");
+        // Serialize inside the writer gate. Slow clients must not leave one fully
+        // encoded copy queued per response. A large outlier is released after use.
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using (var writer = new Utf8JsonWriter(_outputBuffer))
+            {
+                write(writer);
+            }
+
+            var header = Encoding.ASCII.GetBytes($"Content-Length: {_outputBuffer.WrittenCount}\r\n\r\n");
             await _output.WriteAsync(header, cancellationToken).ConfigureAwait(false);
-            buffer.Position = 0;
-            await buffer.CopyToAsync(_output, cancellationToken).ConfigureAwait(false);
+            await _output.WriteAsync(_outputBuffer.WrittenMemory, cancellationToken).ConfigureAwait(false);
             await _output.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
+            if (_outputBuffer.Capacity > 1024 * 1024)
+            {
+                _outputBuffer = new(4096);
+            }
+            else
+            {
+                _outputBuffer.ResetWrittenCount();
+            }
+
             _writeGate.Release();
         }
     }

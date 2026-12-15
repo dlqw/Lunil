@@ -754,6 +754,38 @@ public sealed class LuaWorkspaceTests
     }
 
     [Fact]
+    public async Task CompactIndexSharesOnlyUnchangedOrderedContributionsAndKeepsFreshMetrics()
+    {
+        using var workspace = new LuaWorkspace();
+        var a = Document("a", "local M = {}\nfunction M.alpha() end\nreturn M");
+        var b = Document("b", "local N = {}\nfunction N.beta() end\nreturn N");
+        var first = await workspace.AnalyzeCompactAsync([a, b]);
+        var second = await workspace.AnalyzeCompactAsync([b, a]);
+        Assert.Same(first.ExportGraph, second.ExportGraph);
+        Assert.Same(first.CallBindings, second.CallBindings);
+        Assert.Equal(2, second.Metrics.CacheHitCount);
+        Assert.Equal(0, second.Metrics.CacheMissCount);
+        Assert.Equal(first.Metrics.IndexedReferenceCount, second.Metrics.IndexedReferenceCount);
+
+        var changed = await workspace.AnalyzeCompactAsync([a, Document("b", "local N = {}\nfunction N.gamma() end\nreturn N")]);
+        Assert.NotSame(second.ExportGraph, changed.ExportGraph);
+        Assert.Single(changed.FindMemberReferences("alpha"));
+        Assert.Single(changed.FindMemberReferences("gamma"));
+        Assert.Empty(changed.FindMemberReferences("beta"));
+        Assert.Single(first.FindMemberReferences("beta"));
+        var truncated = await workspace.AnalyzeCompactAsync([a]);
+        Assert.Single(truncated.Modules);
+        Assert.Empty(truncated.FindMemberReferences("gamma"));
+        Assert.Single(truncated.FindMemberReferences("alpha"));
+        var restored = await workspace.AnalyzeCompactAsync([a, b]);
+        Assert.Single(restored.FindMemberReferences("beta"));
+        workspace.ClearCache();
+        var cleared = await workspace.AnalyzeCompactAsync([a, b]);
+        Assert.NotSame(restored.ExportGraph, cleared.ExportGraph);
+        Assert.Equal(2, cleared.Metrics.CacheMissCount);
+    }
+
+    [Fact]
     public async Task CompactSnapshotsIndexMemberReferencesByName()
     {
         using var workspace = new LuaWorkspace();
@@ -881,6 +913,41 @@ public sealed class LuaWorkspaceTests
 
         Assert.True(result.Metrics.CacheEvictionCount > 0);
         Assert.InRange(result.Metrics.CacheResidentBytes, 0, 4_096);
+    }
+
+    [Fact]
+    public async Task RepeatedDiskCacheMaintenanceHonorsBudgetAndLeavesActiveWritesAlone()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "lunil-workspace-cache-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var shard = Directory.CreateDirectory(Path.Combine(root, "v1", "aa"));
+            var temporary = Path.Combine(shard.FullName, "active.lunilcache.123.tmp");
+            var old = Path.Combine(shard.FullName, "old.lunilcache");
+            await File.WriteAllTextAsync(temporary, "partial");
+            await File.WriteAllBytesAsync(old, new byte[800]);
+            File.SetLastAccessTimeUtc(old, DateTime.UtcNow.AddDays(-1));
+            using var workspace = new LuaWorkspace(new LuaWorkspaceOptions
+            {
+                DiskCacheDirectory = root,
+                MaximumDiskCacheBytes = 1024,
+            });
+
+            for (var value = 0; value < 5; value++)
+            {
+                var result = await workspace.AnalyzeAsync([Document("app", $"return {value}")]);
+                Assert.True(result.Succeeded);
+                var files = new DirectoryInfo(root).GetFiles("*.lunilcache", SearchOption.AllDirectories);
+                Assert.NotEmpty(files);
+                Assert.True(files.Sum(static file => file.Length) <= 1024);
+                Assert.False(File.Exists(old));
+                Assert.True(File.Exists(temporary));
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     [Fact]

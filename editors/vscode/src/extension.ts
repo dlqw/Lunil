@@ -7,7 +7,6 @@ import {
   ErrorAction,
   LanguageClient,
   LanguageClientOptions,
-  ProgressType,
   ServerOptions,
   State
 } from 'vscode-languageclient/node';
@@ -103,6 +102,9 @@ class LunilClientController implements vscode.Disposable {
   private readonly watcher = vscode.workspace.createFileSystemWatcher('**/*.lua');
   private readonly disposables: vscode.Disposable[] = [];
   private client: LanguageClient | undefined;
+  private readonly clientSubscriptions: vscode.Disposable[] = [];
+  private lifecycle = Promise.resolve();
+  private sentSettings = '';
   private restartTimer: NodeJS.Timeout | undefined;
   private stableTimer: NodeJS.Timeout | undefined;
   private restartAttempts = 0;
@@ -117,11 +119,11 @@ class LunilClientController implements vscode.Disposable {
     this.status.name = 'Lunil';
     this.status.command = 'lunil.showMenu';
     this.setStatus('stopped', t().statusIdle);
-    this.status.show();
     this.disposables.push(
       this.output,
       this.status,
       this.watcher,
+      vscode.window.onDidChangeActiveTextEditor(() => this.updateVisibility()),
       vscode.workspace.registerTextDocumentContentProvider('lunil-host', this.hostDocuments),
       vscode.workspace.registerTextDocumentContentProvider('lunil-builtin', this.builtinDocuments),
       vscode.commands.registerCommand('lunil.restartServer', () => this.restart()),
@@ -157,11 +159,29 @@ class LunilClientController implements vscode.Disposable {
     await this.start();
   }
 
-  public async stop(): Promise<void> {
+  private enqueue(operation: () => Promise<void>): Promise<void> {
+    const result = this.lifecycle.then(operation);
+    this.lifecycle = result.catch(error => this.logError('lifecycle', error));
+    return result;
+  }
+
+  public stop(): Promise<void> {
+    return this.enqueue(() => this.stopClient());
+  }
+
+  private detachClient(): void {
+    this.client = undefined;
+    this.sentSettings = '';
+    for (const disposable of this.clientSubscriptions.splice(0)) {
+      disposable.dispose();
+    }
+  }
+
+  private async stopClient(): Promise<void> {
     this.stopping = true;
     this.clearTimers();
     const current = this.client;
-    this.client = undefined;
+    this.detachClient();
     if (current !== undefined) {
       if (current.needsStop()) {
         await current.stop().catch(error => this.logError('stop', error));
@@ -173,19 +193,26 @@ class LunilClientController implements vscode.Disposable {
 
   public dispose(): void {
     this.disposed = true;
-    void this.stop();
-    for (const disposable of this.disposables.splice(0)) {
-      disposable.dispose();
-    }
+    void this.stop().finally(() => {
+      for (const disposable of this.disposables.splice(0)) {
+        disposable.dispose();
+      }
+    });
   }
 
-  private async start(): Promise<void> {
+  private start(): Promise<void> {
+    return this.enqueue(() => this.startClient());
+  }
+
+  private async startClient(): Promise<void> {
     if (this.disposed || this.client !== undefined || !vscode.workspace.isTrusted) {
       this.output.appendLine(`[${timestamp()}] start: skipped (disposed=${this.disposed} clientExists=${this.client !== undefined} trusted=${vscode.workspace.isTrusted})`);
       return;
     }
 
     this.stopping = false;
+    this.lastIndexDetail = '';
+    this.lastIndexUpdate = 0;
     this.setStatus('starting', t().statusStarting);
     try {
       const executable = await this.resolveServer();
@@ -203,6 +230,8 @@ class LunilClientController implements vscode.Disposable {
           }
         }
       };
+      const settings = configurationObject(configuration);
+      this.sentSettings = JSON.stringify(settings);
       const clientOptions: LanguageClientOptions = {
         documentSelector: [
           { language: 'lua', scheme: 'file' },
@@ -210,17 +239,14 @@ class LunilClientController implements vscode.Disposable {
           { language: 'lua', scheme: 'lunil-builtin' },
           { language: 'lua', scheme: 'lunil-host' }
         ],
-        synchronize: {
-          configurationSection: 'lunil',
-          fileEvents: this.watcher
-        },
-        workspaceFolder: vscode.workspace.workspaceFolders?.[0],
+        synchronize: { fileEvents: this.watcher },
         outputChannel: this.output,
         traceOutputChannel: this.output,
         initializationOptions: {
           extensionVersion: this.context.extension.packageJSON.version,
           platform: platformRid(),
-          locale: resolveLocaleTag()
+          locale: resolveLocaleTag(),
+          settings: { lunil: settings }
         },
         middleware: {
           provideHover: async (document, position, token, next) => {
@@ -260,27 +286,24 @@ class LunilClientController implements vscode.Disposable {
           },
           provideCodeActions: async (document, range, context, token, next) => {
             const provided = await next(document, range, context, token);
-            const items: (vscode.CodeAction | vscode.Command)[] =
-              provided === undefined || provided === null
-                ? []
-                : Array.isArray(provided)
-                  ? [...provided]
-                  : [...provided];
+            const items: (vscode.CodeAction | vscode.Command)[] = [...(provided ?? [])];
+            if (vscode.workspace.workspaceFolders === undefined ||
+                (context.only !== undefined && !context.only.contains(vscode.CodeActionKind.QuickFix))) {
+              return items;
+            }
+
+            const suppressed = new Set(vscode.workspace.getConfiguration('lunil')
+              .get<string[]>('server.suppressedDiagnosticCodes', []));
             for (const diagnostic of context.diagnostics) {
               const code = typeof diagnostic.code === 'string' ? diagnostic.code : undefined;
-              if (code === undefined || !/^LUA\d+$/.test(code)) {
+              if (diagnostic.source !== 'lunil' || code === undefined || !/^LUA\d{4}$/.test(code) || suppressed.has(code)) {
                 continue;
               }
-              const suppressed = vscode.workspace.getConfiguration('lunil')
-                .get<string[]>('server.suppressedDiagnosticCodes', []);
-              if (suppressed.includes(code)) {
-                continue;
-              }
-              items.push({
-                title: `Suppress ${code} in this workspace (lunil.server.suppressedDiagnosticCodes)`,
-                kind: vscode.CodeActionKind.QuickFix,
-                command: { title: `Suppress ${code}`, command: 'lunil._suppressDiagnostic', arguments: [code] }
-              } as vscode.CodeAction);
+              suppressed.add(code);
+              const action = new vscode.CodeAction(t().suppressWorkspace(code), vscode.CodeActionKind.QuickFix);
+              action.diagnostics = [diagnostic];
+              action.command = { title: action.title, command: 'lunil._suppressDiagnostic', arguments: [code] };
+              items.push(action);
             }
             return items;
           }
@@ -297,16 +320,22 @@ class LunilClientController implements vscode.Disposable {
         clientOptions
       );
       this.client = client;
-      this.disposables.push(
-        client.onDidChangeState(event => this.stateChanged(event.newState)),
-        client.onProgress(new ProgressType<LunilWorkDoneProgress>(), 'lunil-workspace-index',
-          progress => this.workDoneProgress(progress)));
-      client.onNotification('lunil/indexProgress', progress => this.indexProgress(progress));
+      this.clientSubscriptions.push(
+        client.onDidChangeState(event => {
+          if (this.client === client) this.stateChanged(event.newState);
+        }),
+        client.onNotification('lunil/indexProgress', progress => {
+          if (this.client === client) this.indexProgress(progress);
+        }));
       await client.start();
-      await client.setTrace(traceLevel(configuration.get<string>('server.trace', 'off')));
+      if (this.client === client && client.isRunning()) {
+        await this.syncSettings(client);
+        await client.setTrace(traceLevel(vscode.workspace.getConfiguration('lunil').get<string>('server.trace', 'off')));
+        void this.refreshIndexedCount();
+      }
     } catch (error) {
       const failed = this.client;
-      this.client = undefined;
+      this.detachClient();
       if (failed !== undefined) {
         await failed.dispose().catch(disposeError => this.logError('dispose failed start', disposeError));
       }
@@ -315,11 +344,13 @@ class LunilClientController implements vscode.Disposable {
     }
   }
 
-  private async restart(): Promise<void> {
-    this.restartAttempts = 0;
-    await this.stop();
-    this.stopping = false;
-    await this.start();
+  private restart(): Promise<void> {
+    this.clearTimers();
+    return this.enqueue(async () => {
+      this.restartAttempts = 0;
+      await this.stopClient();
+      await this.startClient();
+    });
   }
 
   private stateChanged(state: State): void {
@@ -337,7 +368,7 @@ class LunilClientController implements vscode.Disposable {
       this.setStatus('stopped', t().statusStopped);
       this.output.appendLine(`[${timestamp()}] server stopped (stopping=${this.stopping})`);
       const stopped = this.client;
-      this.client = undefined;
+      this.detachClient();
       if (stopped !== undefined) {
         void stopped.dispose().catch(error => this.logError('dispose stopped client', error));
       }
@@ -348,7 +379,7 @@ class LunilClientController implements vscode.Disposable {
   }
 
   private scheduleRestart(): void {
-    if (this.disposed || this.stopping || !vscode.workspace.isTrusted) {
+    if (this.disposed || this.stopping || this.restartTimer !== undefined || !vscode.workspace.isTrusted) {
       return;
     }
     const maximum = vscode.workspace.getConfiguration('lunil')
@@ -364,7 +395,11 @@ class LunilClientController implements vscode.Disposable {
     const delay = Math.min(30_000, 500 * (2 ** this.restartAttempts));
     this.restartAttempts++;
     this.setStatus('restarting', t().restartingIn(Math.ceil(delay / 1000)));
-    this.restartTimer = setTimeout(() => void this.start(), delay);
+    if (this.stableTimer !== undefined) clearTimeout(this.stableTimer);
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = undefined;
+      void this.start();
+    }, delay);
   }
 
   private async resolveServer(): Promise<string> {
@@ -407,7 +442,7 @@ class LunilClientController implements vscode.Disposable {
     }
   }
 
-  private async clearCache(): Promise<void> {
+  private async clearCache(): Promise<{ cleared?: boolean } | undefined> {
     const result = await this.request('lunil/clearCache') as { cleared?: boolean } | undefined;
     if (result === undefined) {
       return;
@@ -415,9 +450,10 @@ class LunilClientController implements vscode.Disposable {
     vscode.window.setStatusBarMessage(
       result.cleared === true ? t().cacheCleared : t().noCacheToClear,
       4_000);
+    return result;
   }
 
-  private async reindexWorkspace(): Promise<void> {
+  private async reindexWorkspace(): Promise<{ modules?: number } | undefined> {
     const result = await this.request('lunil/reindex') as { modules?: number } | undefined;
     if (result === undefined) {
       return;
@@ -426,6 +462,7 @@ class LunilClientController implements vscode.Disposable {
       t().reindexed(result.modules ?? 0),
       4_000);
     await this.refreshIndexedCount();
+    return result;
   }
 
   /** Adds a Lunil diagnostic code to the workspace suppression setting. */
@@ -436,10 +473,10 @@ class LunilClientController implements vscode.Disposable {
       vscode.window.setStatusBarMessage(t().alreadySuppressed(code), 4_000);
       return;
     }
-    const target = vscode.workspace.workspaceFolders !== undefined
-      ? vscode.ConfigurationTarget.Workspace
-      : vscode.ConfigurationTarget.Global;
-    await configuration.update('server.suppressedDiagnosticCodes', [...current, code], target);
+    if (vscode.workspace.workspaceFolders === undefined || !/^LUA\d{4}$/.test(code)) {
+      return;
+    }
+    await configuration.update('server.suppressedDiagnosticCodes', [...current, code], vscode.ConfigurationTarget.Workspace);
     vscode.window.setStatusBarMessage(t().suppressed(code), 4_000);
   }
 
@@ -480,6 +517,8 @@ class LunilClientController implements vscode.Disposable {
     return {
       label: `${prefix} ${label}`,
       description,
+      detail: `${vscode.workspace.asRelativePath(vscode.Uri.parse(uri), true)} · ${range.start.line + 1}:${range.start.character + 1}`,
+      alwaysShow: false,
       uri,
       line: range.start.line,
       character: range.start.character
@@ -511,43 +550,50 @@ class LunilClientController implements vscode.Disposable {
     pick.matchOnDetail = true;
     pick.ignoreFocusOut = false;
 
-    let sequence = 0;
+    const client = this.client;
+    let active: vscode.CancellationTokenSource | undefined;
     let debounce: ReturnType<typeof setTimeout> | undefined;
+    const cancel = () => {
+      if (debounce !== undefined) clearTimeout(debounce);
+      active?.cancel();
+      active?.dispose();
+      active = undefined;
+    };
     pick.onDidChangeValue(value => {
-      if (debounce !== undefined) {
-        clearTimeout(debounce);
-      }
+      cancel();
+      pick.items = [];
       const query = value.trim();
-      if (query === '') {
-        sequence++;
-        pick.items = [];
-        return;
-      }
+      pick.busy = query !== '';
+      if (query === '') return;
 
-      const current = ++sequence;
+      const source = new vscode.CancellationTokenSource();
+      active = source;
       debounce = setTimeout(async () => {
-        pick.busy = true;
         try {
-          const hits = await this.client!.sendRequest('workspace/symbol', { query }) as SymbolHit[] | null;
-          if (current !== sequence) {
-            return;
-          }
+          if (this.client !== client || !client.isRunning()) return;
+          const hits = await client.sendRequest<SymbolHit[] | null>(
+            'workspace/symbol', { query, limit: 200 }, source.token);
+          if (active !== source || this.client !== client) return;
 
-          pick.items = (hits ?? []).slice(0, 200).map(hit => LunilClientController.locationItem(
+          pick.items = (hits ?? []).map(hit => ({ ...LunilClientController.locationItem(
             hit.kind === 12 ? '$(symbol-function)' : '$(symbol-field)',
             hit.name,
             hit.containerName,
             hit.location.uri,
-            hit.location.range));
+            hit.location.range), alwaysShow: true }));
           if (pick.items.length === 0) {
-            pick.items = [{ label: strings.searchEmpty, uri: '', line: 0, character: 0, description: undefined }];
+            pick.items = [{ label: strings.searchEmpty, detail: '', alwaysShow: true, uri: '', line: 0, character: 0, description: undefined }];
           }
         } catch (error) {
-          this.logError('searchEverywhere', error);
+          if (active === source) this.logError('searchEverywhere', error);
         } finally {
-          pick.busy = false;
+          if (active === source) {
+            pick.busy = false;
+            source.dispose();
+            active = undefined;
+          }
         }
-      }, 200);
+      }, 150);
     });
 
     pick.onDidAccept(() => {
@@ -557,7 +603,10 @@ class LunilClientController implements vscode.Disposable {
         pick.hide();
       }
     });
-    pick.onDidHide(() => pick.dispose());
+    pick.onDidHide(() => {
+      cancel();
+      pick.dispose();
+    });
     pick.show();
   }
 
@@ -593,7 +642,7 @@ class LunilClientController implements vscode.Disposable {
       const entry = (item: HierarchyEntry, prefix: string) => {
         const location = item.location;
         return location === undefined || location === null
-          ? { label: `${prefix} ${item.name}`, description: item.moduleName, uri: '', line: 0, character: 0 }
+          ? { label: `${prefix} ${item.name}`, description: item.moduleName, detail: '', alwaysShow: false, uri: '', line: 0, character: 0 }
           : LunilClientController.locationItem(prefix, item.name, item.moduleName, location.uri, location.range);
       };
 
@@ -653,8 +702,9 @@ class LunilClientController implements vscode.Disposable {
       const pick = vscode.window.createQuickPick<ReturnType<typeof LunilClientController.locationItem>>();
       pick.title = `${strings.usagesTitle} (${references.length})`;
       pick.matchOnDescription = true;
+      pick.matchOnDetail = true;
       pick.items = references.map(reference => LunilClientController.locationItem(
-        '$(references)', vscode.workspace.asRelativePath(vscode.Uri.parse(reference.uri), false),
+        '$(references)', path.basename(vscode.Uri.parse(reference.uri).path),
         undefined, reference.uri, reference.range));
       pick.onDidAccept(() => {
         const item = pick.activeItems[0];
@@ -716,6 +766,7 @@ class LunilClientController implements vscode.Disposable {
       readonly run: () => unknown;
     }
     const actions: MenuAction[] = [
+      { label: `$(search) ${t().searchTitle}`, run: () => this.searchEverywhere() },
       {
         label: `$(list-ordered) ${t().menuIndexStatus}`,
         description: `${this.stateText}${this.lastIndexDetail === '' ? '' : ` · ${this.lastIndexDetail}`}`,
@@ -748,17 +799,29 @@ class LunilClientController implements vscode.Disposable {
       void this.restart();
       return;
     }
-    if (this.client?.isRunning() === true) {
-      const settings = vscode.workspace.getConfiguration('lunil');
-      void this.client.sendNotification('workspace/didChangeConfiguration', {
-        settings: { lunil: configurationObject(settings) }
-      });
+    const client = this.client;
+    if (client?.isRunning() === true) {
+      if (event.affectsConfiguration('lunil.server.trace')) {
+        const trace = vscode.workspace.getConfiguration('lunil').get<string>('server.trace', 'off');
+        void client.setTrace(traceLevel(trace)).catch(error => this.logError('trace', error));
+      }
+      void this.syncSettings(client).catch(error => this.logError('settings', error));
+      if (event.affectsConfiguration('lunil.statusBar') || event.affectsConfiguration('lunil.locale')) {
+        void this.refreshIndexedCount();
+      }
     }
   }
 
-  private workDoneProgress(value: LunilWorkDoneProgress): void {
-    if (value.kind === 'end') {
-      this.indexingFinished();
+  private async syncSettings(client: LanguageClient): Promise<void> {
+    const settings = configurationObject(vscode.workspace.getConfiguration('lunil'));
+    const serialized = JSON.stringify(settings);
+    if (this.sentSettings === serialized) return;
+    this.sentSettings = serialized;
+    try {
+      await client.sendNotification('workspace/didChangeConfiguration', { settings: { lunil: settings } });
+    } catch (error) {
+      if (this.client === client && this.sentSettings === serialized) this.sentSettings = '';
+      throw error;
     }
   }
 
@@ -778,8 +841,10 @@ class LunilClientController implements vscode.Disposable {
     const showCount = vscode.workspace.getConfiguration('lunil')
       .get<boolean>('statusBar.showModuleCount', true);
     try {
-      const status = await this.client.sendRequest('lunil/indexStatus') as { total?: number } | undefined;
-      const folderName = vscode.workspace.workspaceFolders?.[0]?.name;
+      const client = this.client;
+      const status = await client.sendRequest<IndexStatusResponse>('lunil/indexStatus');
+      if (this.client !== client || this.state !== 'running') return;
+      const folderName = vscode.workspace.name;
       const count = status?.total ?? 0;
       const parts: string[] = [];
       if (folderName !== undefined && folderName !== '') {
@@ -790,8 +855,8 @@ class LunilClientController implements vscode.Disposable {
       }
       this.stateText = parts.length > 0 ? parts.join(' · ') : t().statusReady;
       this.status.text = statusIcon('running', this.stateText);
-      this.status.tooltip = `Lunil: ready · ${folderName ?? 'no folder'} · ${count} indexed` +
-        (this.lastIndexDetail === '' ? '' : ` · ${this.lastIndexDetail}`);
+      this.status.tooltip = [`Lunil · ${t().statusReady}`, folderName, indexStatusSummary(status)]
+        .filter(Boolean).join('\n');
     } catch {
       // Index status is best-effort; keep the plain ready text.
     }
@@ -802,13 +867,7 @@ class LunilClientController implements vscode.Disposable {
     const total = progress.total ?? 0;
     const completed = progress.completed ?? 0;
     const phase = progress.phase;
-    const detail = [
-      `succeeded:${progress.succeeded ?? 0}`,
-      `in-progress:${progress.inProgress ?? 0}`,
-      `failed:${progress.failed ?? 0}`,
-      `pending:${progress.pending ?? 0}`
-    ].join(' ');
-    const summary = `${completed}/${total} (${detail})`;
+    const summary = `${completed}/${total}`;
     this.lastIndexDetail = summary;
     // Only the terminal phase completes indexing: intermediate phases (loading,
     // declarations, discovery, ...) each reach their own n/total on the way.
@@ -828,10 +887,10 @@ class LunilClientController implements vscode.Disposable {
     this.stateText = indexPhaseLabel(phase);
     const percent = total > 0 ? Math.floor(100 * completed / total) : 0;
     const counts = total > 0 ? `${completed}/${total}` : `${completed}`;
-    this.status.text = `$(sync~spin) Lunil: ${this.stateText} ${counts}`;
-    this.status.tooltip = `Lunil: ${this.stateText} ${counts}` +
-      (total > 0 ? ` (${percent}%)` : '') + ` · ${summary}` +
-      (progress.excluded === undefined || progress.excluded === 0 ? '' : ` · excluded:${progress.excluded}`);
+    this.status.text = `$(sync~spin) Lunil · ${this.stateText} ${counts}`;
+    this.status.tooltip = `Lunil · ${this.stateText} ${counts}` +
+      (total > 0 ? ` (${percent}%)` : '') +
+      (progress.excluded ? `\n${t().indexExcluded(progress.excluded)}` : '');
   }
 
   private async showIndexStatus(): Promise<void> {
@@ -908,7 +967,6 @@ class LunilClientController implements vscode.Disposable {
     pick.busy = true;
     try {
       const status = await this.client!.sendRequest('lunil/indexStatus') as IndexStatusResponse;
-      this.output.appendLine(`[${timestamp()}] indexStatus result: ${JSON.stringify(status)}`);
       pick.placeholder = indexStatusSummary(status);
       pick.items = indexStatusItems(status);
     } finally {
@@ -916,8 +974,17 @@ class LunilClientController implements vscode.Disposable {
     }
   }
 
+  private updateVisibility(): void {
+    if (vscode.window.activeTextEditor?.document.languageId === 'lua' || this.state === 'error') {
+      this.status.show();
+    } else {
+      this.status.hide();
+    }
+  }
+
   private setStatus(kind: ServerState, text: string): void {
     this.state = kind;
+    this.updateVisibility();
     this.stateText = text;
     this.status.text = statusIcon(kind, text);
     this.status.tooltip = `Lunil: ${text}`;
@@ -937,13 +1004,6 @@ class LunilClientController implements vscode.Disposable {
     this.restartTimer = undefined;
     this.stableTimer = undefined;
   }
-}
-
-interface LunilWorkDoneProgress {
-  readonly kind?: 'begin' | 'report' | 'end';
-  readonly title?: string;
-  readonly message?: string;
-  readonly percentage?: number;
 }
 
 interface IndexStatusResponse {
@@ -966,33 +1026,28 @@ interface IndexStatusItem extends vscode.QuickPickItem {
 
 const retryFileButton: vscode.QuickInputButton = {
   iconPath: new vscode.ThemeIcon('debug-restart'),
-  tooltip: 'Retry analyzing this document'
+  get tooltip() { return t().tooltipRetryFile; }
 };
 
 const openFileButton: vscode.QuickInputButton = {
   iconPath: new vscode.ThemeIcon('go-to-file'),
-  tooltip: 'Open document'
+  get tooltip() { return t().tooltipOpenFile; }
 };
 
 const reindexAllButton: vscode.QuickInputButton = {
   iconPath: new vscode.ThemeIcon('sync'),
-  tooltip: 'Reindex workspace'
+  get tooltip() { return t().tooltipReindexAll; }
 };
 
 const refreshStatusButton: vscode.QuickInputButton = {
   iconPath: new vscode.ThemeIcon('refresh'),
-  tooltip: 'Refresh index status'
+  get tooltip() { return t().tooltipRefresh; }
 };
 
 function indexStatusSummary(status: IndexStatusResponse): string {
-  return [
-    `total:${status.total ?? 0}`,
-    `succeeded:${status.succeeded ?? 0}`,
-    `in-progress:${status.inProgress ?? 0}`,
-    `failed:${status.failed ?? 0}`,
-    `pending:${status.pending ?? 0}`,
-    `excluded:${status.excluded ?? 0}`
-  ].join('  ');
+  const labels = t().indexCounts;
+  const counts = [status.total, status.succeeded, status.inProgress, status.failed, status.pending, status.excluded];
+  return labels.map((label, i) => `${label} ${counts[i] ?? 0}`).join(' · ');
 }
 
 function indexStatusItems(status: IndexStatusResponse): IndexStatusItem[] {
@@ -1011,11 +1066,11 @@ function indexStatusItems(status: IndexStatusResponse): IndexStatusItem[] {
 
   const failed = status.failedFiles ?? [];
   const pending = status.pendingFiles ?? [];
-  if (failed.length === 0 && pending.length === 0 && (status.succeeded ?? 0) > 0) {
+  if ((status.succeeded ?? 0) > 0 && status.succeeded === status.total) {
     items.push({ label: `$(check) ${strings.indexAllAnalyzed}`, detail: indexStatusSummary(status) });
   }
   if (failed.length > 0) {
-    items.push({ label: strings.indexFailed(failed.length), kind: vscode.QuickPickItemKind.Separator });
+    items.push({ label: strings.indexFailed(status.failed ?? failed.length), kind: vscode.QuickPickItemKind.Separator });
     for (const entry of failed.slice(0, 200)) {
       const uri = typeof entry === 'string' ? entry : entry.uri;
       if (uri === undefined) {
@@ -1028,12 +1083,12 @@ function indexStatusItems(status: IndexStatusResponse): IndexStatusItem[] {
         buttons: [retryFileButton, openFileButton]
       });
     }
-    if (failed.length > 200) {
-      items.push({ label: strings.indexMoreFailed(failed.length - 200), kind: vscode.QuickPickItemKind.Separator });
+    if ((status.failed ?? 0) > failed.length) {
+      items.push({ label: strings.indexMoreFailed((status.failed ?? 0) - failed.length), kind: vscode.QuickPickItemKind.Separator });
     }
   }
   if (pending.length > 0) {
-    items.push({ label: strings.indexPending(pending.length), kind: vscode.QuickPickItemKind.Separator });
+    items.push({ label: strings.indexPending(status.pending ?? pending.length), kind: vscode.QuickPickItemKind.Separator });
     for (const file of pending.slice(0, 200)) {
       items.push({
         ...fileStatusItem(file, 'pending'),
@@ -1041,13 +1096,13 @@ function indexStatusItems(status: IndexStatusResponse): IndexStatusItem[] {
         buttons: [openFileButton]
       });
     }
-    if (pending.length > 200) {
-      items.push({ label: strings.indexMorePending(pending.length - 200), kind: vscode.QuickPickItemKind.Separator });
+    if ((status.pending ?? 0) > pending.length) {
+      items.push({ label: strings.indexMorePending((status.pending ?? 0) - pending.length), kind: vscode.QuickPickItemKind.Separator });
     }
   }
   const excluded = status.excludedFiles ?? [];
   if (excluded.length > 0) {
-    items.push({ label: strings.indexExcluded(excluded.length), kind: vscode.QuickPickItemKind.Separator });
+    items.push({ label: strings.indexExcluded(status.excluded ?? excluded.length), kind: vscode.QuickPickItemKind.Separator });
     for (const entry of excluded.slice(0, 200)) {
       const uri = typeof entry === 'string' ? entry : entry.uri;
       if (uri === undefined) {
@@ -1063,8 +1118,8 @@ function indexStatusItems(status: IndexStatusResponse): IndexStatusItem[] {
         buttons: [openFileButton]
       });
     }
-    if (excluded.length > 200) {
-      items.push({ label: strings.indexMoreExcluded(excluded.length - 200), kind: vscode.QuickPickItemKind.Separator });
+    if ((status.excluded ?? 0) > excluded.length) {
+      items.push({ label: strings.indexMoreExcluded((status.excluded ?? 0) - excluded.length), kind: vscode.QuickPickItemKind.Separator });
     }
   }
   return items;
@@ -1192,6 +1247,7 @@ function traceLevel(value: string): import('vscode-jsonrpc').Trace {
 function configurationObject(configuration: vscode.WorkspaceConfiguration): Record<string, unknown> {
   return {
     locale: resolveLocaleTag(),
+    languageVersion: configuration.get<string>('languageVersion', '5.4'),
     hostContractPath: configuration.get<string>('hostContractPath', ''),
     hostContractJson: configuration.get<string>('hostContractJson', ''),
     workspace: {
@@ -1206,7 +1262,6 @@ function configurationObject(configuration: vscode.WorkspaceConfiguration): Reco
       classFactories: configuration.get<unknown[]>('analysis.classFactories', [])
     },
     server: {
-      trace: configuration.get<string>('server.trace', 'off'),
       suppressedDiagnosticCodes: configuration.get<string[]>('server.suppressedDiagnosticCodes', [])
     }
   };
@@ -1239,11 +1294,13 @@ interface ClientStrings {
   readonly cacheCleared: string;
   readonly noCacheToClear: string;
   readonly reindexed: (modules: number) => string;
+  readonly suppressWorkspace: (code: string) => string;
   readonly suppressed: (code: string) => string;
   readonly alreadySuppressed: (code: string) => string;
   readonly modules: (count: number) => string;
   readonly indexing: string;
   readonly indexTitle: string;
+  readonly indexCounts: readonly string[];
   readonly indexReindexAction: string;
   readonly indexReindexDetail: string;
   readonly indexRetryFailed: (count: number) => string;
@@ -1303,11 +1360,13 @@ const clientStringsEn: ClientStrings = {
   cacheCleared: 'Lunil: analysis cache cleared.',
   noCacheToClear: 'Lunil: no analysis cache to clear.',
   reindexed: modules => `Lunil: reindexed ${modules} modules.`,
+  suppressWorkspace: code => `Suppress ${code} in this workspace`,
   suppressed: code => `Lunil: ${code} suppressed.`,
   alreadySuppressed: code => `Lunil: ${code} is already suppressed.`,
   modules: count => `${count} module${count === 1 ? '' : 's'}`,
   indexing: 'indexing',
   indexTitle: 'Lunil Index Status',
+  indexCounts: ['Total', 'Indexed', 'In progress', 'Failed', 'Pending', 'Excluded'],
   indexReindexAction: 'Reindex Workspace',
   indexReindexDetail: 'rebuild the index',
   indexRetryFailed: count => `Retry Failed (${count})`,
@@ -1367,11 +1426,13 @@ const clientStringsZh: ClientStrings = {
   cacheCleared: 'Lunil: 分析缓存已清除。',
   noCacheToClear: 'Lunil: 没有可清除的分析缓存。',
   reindexed: modules => `Lunil: 已重建 ${modules} 个模块的索引。`,
+  suppressWorkspace: code => `Lunil 将在当前工作区中忽略 ${code} 诊断。`,
   suppressed: code => `Lunil: 已抑制 ${code}。`,
   alreadySuppressed: code => `Lunil: ${code} 已处于抑制状态。`,
   modules: count => `${count} 个模块`,
   indexing: '索引中',
   indexTitle: 'Lunil 索引状态',
+  indexCounts: ['文件总数', '已建立索引', '正在分析', '分析失败', '等待分析', '已排除'],
   indexReindexAction: '重建工作区索引',
   indexReindexDetail: '重建索引',
   indexRetryFailed: count => `重试失败项 (${count})`,

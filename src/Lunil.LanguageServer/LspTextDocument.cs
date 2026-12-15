@@ -21,7 +21,7 @@ internal sealed class LspTextDocument
 {
     private string? _text;
     private byte[]? _utf8;
-    private int[]? _lineStarts;
+    private LineMap? _lineStarts;
     private long _lastAccess;
     private int _recordedByteLength = -1;
     private bool _trimmed;
@@ -51,7 +51,7 @@ internal sealed class LspTextDocument
         int version,
         string? text,
         byte[]? utf8,
-        int[]? lineStarts,
+        LineMap? lineStarts,
         bool isOpen,
         int recordedByteLength,
         bool trimmed)
@@ -243,7 +243,10 @@ internal sealed class LspTextDocument
     public int ToByteOffset(LspPosition position)
     {
         var characterOffset = ToCharOffset(position);
-        return Encoding.UTF8.GetByteCount(Text.AsSpan(0, characterOffset));
+        var lines = LineIndex;
+        var line = Math.Clamp(position.Line, 0, lines.Characters.Length - 1);
+        var start = lines.Characters[line];
+        return lines.Bytes[line] + Encoding.UTF8.GetByteCount(Text.AsSpan(start, characterOffset - start));
     }
 
     public LspPosition ToPosition(int byteOffset)
@@ -255,9 +258,17 @@ internal sealed class LspTextDocument
             bounded--;
         }
 
-        var characterOffset = Encoding.UTF8.GetCharCount(utf8[..bounded]);
-        var line = FindLine(characterOffset);
-        return new LspPosition(line, characterOffset - LineIndex[line]);
+        var lines = LineIndex;
+        var found = Array.BinarySearch(lines.Bytes, bounded);
+        var line = found >= 0 ? found : ~found - 1;
+        var start = lines.Bytes[line];
+        // The interior of CRLF is not an addressable editor position.
+        if (bounded > start && bounded < utf8.Length && utf8[bounded - 1] == '\r' && utf8[bounded] == '\n')
+        {
+            bounded--;
+        }
+
+        return new LspPosition(line, Encoding.UTF8.GetCharCount(utf8[start..bounded]));
     }
 
     public LspRange ToRange(TextSpan span) => new(
@@ -266,7 +277,7 @@ internal sealed class LspTextDocument
 
     public int ToCharOffset(LspPosition position)
     {
-        var lineStarts = LineIndex;
+        var lineStarts = LineIndex.Characters;
         var line = Math.Clamp(position.Line, 0, lineStarts.Length - 1);
         var lineStart = lineStarts[line];
         var lineEnd = line + 1 < lineStarts.Length ? lineStarts[line + 1] : Text.Length;
@@ -275,7 +286,7 @@ internal sealed class LspTextDocument
             lineEnd--;
         }
 
-        var result = Math.Clamp(lineStart + Math.Max(0, position.Character), lineStart, lineEnd);
+        var result = lineStart + Math.Clamp(position.Character, 0, lineEnd - lineStart);
         if (result > lineStart && result < Text.Length &&
             char.IsHighSurrogate(Text[result - 1]) && char.IsLowSurrogate(Text[result]))
         {
@@ -285,38 +296,39 @@ internal sealed class LspTextDocument
         return result;
     }
 
-    private int[] LineIndex => _lineStarts ??= BuildLineStarts(Text);
+    private LineMap LineIndex => _lineStarts ??= BuildLineStarts(Utf8.Span);
 
     internal LspTextDocument WithVersion(int version) => Version == version
         ? this
         : new LspTextDocument(Uri, version, _text, _utf8, _lineStarts, IsOpen, _recordedByteLength, _trimmed);
 
-    private int FindLine(int characterOffset)
-    {
-        var index = Array.BinarySearch(LineIndex, characterOffset);
-        return index >= 0 ? index : Math.Max(0, ~index - 1);
-    }
+    // Index once in both encodings. Token-heavy requests convert thousands of ranges.
+    private sealed record LineMap(int[] Bytes, int[] Characters);
 
-    private static int[] BuildLineStarts(string text)
+    private static LineMap BuildLineStarts(ReadOnlySpan<byte> source)
     {
-        var starts = new List<int> { 0 };
-        for (var index = 0; index < text.Length; index++)
+        var bytes = new List<int> { 0 };
+        var characters = new List<int> { 0 };
+        var start = 0;
+        while (start < source.Length)
         {
-            if (text[index] == '\r')
+            var length = source[start..].IndexOfAny((byte)'\n', (byte)'\r');
+            if (length < 0)
             {
-                if (index + 1 < text.Length && text[index + 1] == '\n')
-                {
-                    index++;
-                }
+                break;
+            }
 
-                starts.Add(index + 1);
-            }
-            else if (text[index] == '\n')
+            var end = start + length + 1;
+            if (end < source.Length && source[end - 1] == '\r' && source[end] == '\n')
             {
-                starts.Add(index + 1);
+                end++;
             }
+
+            bytes.Add(end);
+            characters.Add(characters[^1] + Encoding.UTF8.GetCharCount(source[start..end]));
+            start = end;
         }
 
-        return [.. starts];
+        return new LineMap([.. bytes], [.. characters]);
     }
 }
