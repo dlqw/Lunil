@@ -126,10 +126,12 @@ internal sealed partial class LuaLanguageService
         var snapshot = workspace.GetSnapshot();
         var roots = workspace.RequireSearchPaths.Select(static root =>
             root.Replace('/', '.').Replace('\\', '.').Trim('.') + ".").ToArray();
-        foreach (var module in snapshot?.Modules ?? [])
+        var modules = snapshot is null
+            ? workspace.GetModuleUris().Keys
+            : snapshot.Modules.Select(static module => module.Identity.Name);
+        foreach (var name in modules)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var name = module.Identity.Name;
             if (name == context.Analysis.Module.Name || name.Contains(':', StringComparison.Ordinal))
             {
                 continue;

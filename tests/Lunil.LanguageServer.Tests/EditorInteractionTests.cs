@@ -105,6 +105,23 @@ public sealed class EditorInteractionTests
         Assert.Empty(await CompleteAsync(workspace, text));
     }
 
+    [Fact]
+    public async Task RequireCompletionIncludesLoadedFilesBeforeInitialIndexPublication()
+    {
+        using var workspace = new LanguageServerWorkspace();
+        const string source = "local x = require('ut";
+        workspace.LoadDocumentsForScale([
+            new LspTextDocument(new Uri("file:///src/util.lua"), 1, "return {}"),
+            new LspTextDocument(DocumentUri, 1, source),
+        ]);
+
+        Assert.Null(workspace.GetSnapshot());
+        var result = await new LuaLanguageService(workspace).CompletionAsync(At(0, source.Length), CancellationToken.None);
+        var item = Assert.Single(result!["items"]!.AsArray());
+        Assert.Equal("util", item!["label"]!.GetValue<string>());
+        Assert.Equal("util", item["textEdit"]!["newText"]!.GetValue<string>());
+    }
+
     [Theory]
     [InlineData("local x = require 'lib/u|til'", "lib/util", 19)]
     [InlineData("local x = require(\"lib.u|til\")", "lib.util", 19)]
@@ -117,7 +134,9 @@ public sealed class EditorInteractionTests
         workspace.Open(new Uri("file:///src/scripts/lib/util.lua"), 1, "return {}");
         workspace.Open(DocumentUri, 1, source.Replace("|", "", StringComparison.Ordinal));
         await workspace.WaitForWorkspaceSettledAsync();
-        var item = Assert.Single(await CompleteAsync(workspace, source));
+        var result = await new LuaLanguageService(workspace).CompletionAsync(
+            At(0, source.IndexOf('|', StringComparison.Ordinal)), CancellationToken.None);
+        var item = Assert.Single(result!["items"]!.AsArray());
         Assert.Equal(label, item!["label"]!.GetValue<string>());
         var edit = item["textEdit"]!;
         Assert.Equal(label, edit["newText"]!.GetValue<string>());
@@ -337,6 +356,21 @@ public sealed class EditorInteractionTests
         restoring = true;
         workspace.UpdateSuppressedDiagnosticCodes([]);
         await restored.Task.WaitAsync(TimeSpan.FromSeconds(20));
+    }
+
+    [Fact]
+    public async Task ExistingWaiterFollowsAnIndexReplacedWhileDebouncing()
+    {
+        using var workspace = new LanguageServerWorkspace();
+        workspace.Initialize([]);
+        workspace.Open(DocumentUri, 1, "return 1");
+        var waiting = workspace.WaitForScheduledIndexAsync();
+        Assert.True(workspace.Change(DocumentUri, 2, [new LspTextChange(null, "return 2")]));
+        await waiting.WaitAsync(TimeSpan.FromSeconds(20));
+
+        var snapshot = workspace.GetCurrentSnapshot();
+        Assert.NotNull(snapshot);
+        Assert.Single(snapshot.Modules);
     }
 
     [Fact]
