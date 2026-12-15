@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Lunil.Core;
 using Lunil.Workspace;
 
 namespace Lunil.LanguageServer;
@@ -14,8 +15,9 @@ internal sealed class LuaLanguageServer : IDisposable
     private bool _initialized;
     private bool _shutdown;
     private bool _supportsWorkDoneProgress;
-    private volatile bool _progressReady;
-    private LuaWorkspaceProgressPhase? _progressPhase;
+    private volatile bool _clientReady;
+    private int _progressSequence;
+    private string? _progressToken;
     private readonly SemaphoreSlim _progressGate = new(1, 1);
 
     public LuaLanguageServer(JsonRpcConnection connection)
@@ -55,6 +57,11 @@ internal sealed class LuaLanguageServer : IDisposable
     {
         if (request.Method == "initialize")
         {
+            if (request.Parameters.ValueKind != JsonValueKind.Object)
+            {
+                throw new JsonRpcException(-32602, "Initialize requires an object.");
+            }
+
             return Initialize(request.Parameters);
         }
 
@@ -64,7 +71,7 @@ internal sealed class LuaLanguageServer : IDisposable
             return null;
         }
 
-        if (!_initialized && request.Method != "initialized")
+        if (!_initialized)
         {
             throw new JsonRpcException(-32002, "Server has not been initialized.");
         }
@@ -104,16 +111,23 @@ internal sealed class LuaLanguageServer : IDisposable
                 .ConfigureAwait(false),
             "textDocument/documentSymbol" => await _service.DocumentSymbolsAsync(
                 request.Parameters, cancellationToken).ConfigureAwait(false),
-            "workspace/symbol" => _service.WorkspaceSymbols(
-                request.Parameters.TryGetProperty("query", out var query) ? query.GetString() ?? string.Empty : string.Empty),
+            "workspace/symbol" => await Task.Run(() => _service.WorkspaceSymbols(
+                request.Parameters.TryGetProperty("query", out var query) ? query.GetString() ?? string.Empty : string.Empty,
+                request.Parameters.TryGetProperty("limit", out var limit) &&
+                    limit.ValueKind == JsonValueKind.Number && limit.TryGetInt32(out var count) && count > 0
+                        ? count : int.MaxValue, cancellationToken), cancellationToken).ConfigureAwait(false),
             "textDocument/semanticTokens/full" => await _service.SemanticTokensAsync(
                 request.Parameters, delta: false, cancellationToken).ConfigureAwait(false),
             "textDocument/semanticTokens/full/delta" => await _service.SemanticTokensAsync(
                 request.Parameters, delta: true, cancellationToken).ConfigureAwait(false),
             "textDocument/inlayHint" => await _service.InlayHintsAsync(request.Parameters, cancellationToken)
                 .ConfigureAwait(false),
-            "textDocument/foldingRange" => _service.FoldingRanges(GetUri(request.Parameters)),
-            "textDocument/selectionRange" => _service.SelectionRanges(request.Parameters),
+            "textDocument/documentHighlight" => await _service.DocumentHighlightsAsync(request.Parameters, cancellationToken)
+                .ConfigureAwait(false),
+            "textDocument/foldingRange" => await _service.FoldingRangesAsync(GetUri(request.Parameters), cancellationToken)
+                .ConfigureAwait(false),
+            "textDocument/selectionRange" => await _service.SelectionRangesAsync(request.Parameters, cancellationToken)
+                .ConfigureAwait(false),
             "textDocument/codeAction" => _service.CodeActions(request.Parameters),
             "textDocument/prepareCallHierarchy" => await _service.PrepareCallHierarchyAsync(
                 request.Parameters, cancellationToken).ConfigureAwait(false),
@@ -147,7 +161,9 @@ internal sealed class LuaLanguageServer : IDisposable
 
         var folders = new List<Uri>();
         _supportsWorkDoneProgress = parameters.TryGetProperty("capabilities", out var clientCapabilities) &&
+            clientCapabilities.ValueKind == JsonValueKind.Object &&
             clientCapabilities.TryGetProperty("window", out var windowCapabilities) &&
+            windowCapabilities.ValueKind == JsonValueKind.Object &&
             windowCapabilities.TryGetProperty("workDoneProgress", out var workDoneProgress) &&
             workDoneProgress.ValueKind == JsonValueKind.True;
         if (parameters.TryGetProperty("workspaceFolders", out var workspaceFolders) &&
@@ -169,6 +185,7 @@ internal sealed class LuaLanguageServer : IDisposable
 
         _workspace.Initialize(folders);
         if (parameters.TryGetProperty("initializationOptions", out var initializationOptions) &&
+            initializationOptions.ValueKind == JsonValueKind.Object &&
             initializationOptions.TryGetProperty("locale", out var localeElement) &&
             localeElement.ValueKind == JsonValueKind.String &&
             ServerLocalization.TryParse(localeElement.GetString(), out var locale))
@@ -177,6 +194,12 @@ internal sealed class LuaLanguageServer : IDisposable
         }
 
         _initialized = true;
+        if (initializationOptions.ValueKind == JsonValueKind.Object &&
+            initializationOptions.TryGetProperty("settings", out _))
+        {
+            DidChangeConfiguration(initializationOptions);
+        }
+
         // Informational: window/logMessage renders as Info in the editor's output
         // channel, unlike stderr which VS Code categorizes as an error regardless of
         // content.
@@ -210,7 +233,7 @@ internal sealed class LuaLanguageServer : IDisposable
         ["completionProvider"] = new JsonObject
         {
             ["resolveProvider"] = false,
-            ["triggerCharacters"] = new JsonArray(".", ":", "@"),
+            ["triggerCharacters"] = new JsonArray(".", ":", "@", "'", "\"", "/"),
         },
         ["hoverProvider"] = true,
         ["signatureHelpProvider"] = new JsonObject
@@ -244,6 +267,7 @@ internal sealed class LuaLanguageServer : IDisposable
         },
         ["inlayHintProvider"] = true,
         ["callHierarchyProvider"] = true,
+        ["documentHighlightProvider"] = true,
         ["foldingRangeProvider"] = true,
         ["selectionRangeProvider"] = true,
         ["codeActionProvider"] = new JsonObject
@@ -263,10 +287,7 @@ internal sealed class LuaLanguageServer : IDisposable
 
     private JsonNode? Initialized()
     {
-        if (_supportsWorkDoneProgress)
-        {
-            _ = CreateProgressTokenAsync();
-        }
+        _clientReady = true;
 
         return null;
     }
@@ -328,17 +349,9 @@ internal sealed class LuaLanguageServer : IDisposable
     private JsonNode? DidSave(JsonElement parameters)
     {
         var uri = GetUri(parameters);
-        if (parameters.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String &&
-            _workspace.TryGetDocument(uri, out var document))
+        if (parameters.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String)
         {
-            // The client owns the version counter: a save whose text already matches
-            // the synchronized document must not fabricate a version bump that would
-            // desynchronize later didChange notifications.
-            if (!string.Equals(document.Text, text.GetString(), StringComparison.Ordinal))
-            {
-                _workspace.Change(uri, document.Version + 1,
-                    [new LspTextChange(null, text.GetString()!)]);
-            }
+            _workspace.Save(uri, text.GetString()!);
         }
 
         return null;
@@ -380,8 +393,16 @@ internal sealed class LuaLanguageServer : IDisposable
 
     private JsonNode? DidChangeConfiguration(JsonElement parameters)
     {
-        if (!parameters.TryGetProperty("settings", out var settings)) return null;
+        if (parameters.ValueKind != JsonValueKind.Object || !parameters.TryGetProperty("settings", out var settings) ||
+            settings.ValueKind != JsonValueKind.Object) return null;
         var lunil = settings.TryGetProperty("lunil", out var nested) ? nested : settings;
+        if (lunil.ValueKind != JsonValueKind.Object) return null;
+        if (lunil.TryGetProperty("languageVersion", out var version) && version.ValueKind == JsonValueKind.String &&
+            LuaLanguageVersions.TryParse(version.GetString(), out var languageVersion))
+        {
+            _workspace.ConfigureLanguageVersion(languageVersion);
+        }
+
         if (lunil.TryGetProperty("locale", out var localeElement) &&
             localeElement.ValueKind == JsonValueKind.String &&
             ServerLocalization.TryParse(localeElement.GetString(), out var locale))
@@ -389,7 +410,7 @@ internal sealed class LuaLanguageServer : IDisposable
             _localization.Locale = locale;
         }
 
-        if (lunil.TryGetProperty("workspace", out var workspace) &&
+        if (lunil.TryGetProperty("workspace", out var workspace) && workspace.ValueKind == JsonValueKind.Object &&
             workspace.TryGetProperty("library", out var libraryElement) &&
             libraryElement.ValueKind == JsonValueKind.Array)
         {
@@ -398,7 +419,7 @@ internal sealed class LuaLanguageServer : IDisposable
                 .Select(static item => item.GetString()));
         }
 
-        if (lunil.TryGetProperty("require", out var require) &&
+        if (lunil.TryGetProperty("require", out var require) && require.ValueKind == JsonValueKind.Object &&
             require.TryGetProperty("searchPaths", out var searchPathsElement) &&
             searchPathsElement.ValueKind == JsonValueKind.Array)
         {
@@ -407,7 +428,7 @@ internal sealed class LuaLanguageServer : IDisposable
                 .Select(static item => item.GetString()));
         }
 
-        if (lunil.TryGetProperty("analysis", out var analysis))
+        if (lunil.TryGetProperty("analysis", out var analysis) && analysis.ValueKind == JsonValueKind.Object)
         {
             var excludePatterns = analysis.TryGetProperty("exclude", out var excludeElement) &&
                 excludeElement.ValueKind == JsonValueKind.Array
@@ -451,8 +472,23 @@ internal sealed class LuaLanguageServer : IDisposable
             jsonElement.ValueKind == JsonValueKind.String ? jsonElement.GetString() : null;
         var path = lunil.TryGetProperty("hostContractPath", out var pathElement) &&
             pathElement.ValueKind == JsonValueKind.String ? pathElement.GetString() : null;
-        _workspace.ConfigureHostContract(json, path);
-        if (lunil.TryGetProperty("server", out var server) &&
+        if (jsonElement.ValueKind != JsonValueKind.Undefined || pathElement.ValueKind != JsonValueKind.Undefined)
+        {
+            try
+            {
+                _workspace.ConfigureHostContract(json, path);
+            }
+            catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException or
+                ArgumentException or InvalidOperationException or NotSupportedException)
+            {
+                _ = _connection.SendNotificationAsync("window/showMessage", new JsonObject
+                {
+                    ["type"] = 2,
+                    ["message"] = $"Lunil could not load the host contract. Keeping previous settings. {exception.Message}",
+                });
+            }
+        }
+        if (lunil.TryGetProperty("server", out var server) && server.ValueKind == JsonValueKind.Object &&
             server.TryGetProperty("suppressedDiagnosticCodes", out var codesElement) &&
             codesElement.ValueKind == JsonValueKind.Array)
         {
@@ -518,14 +554,23 @@ internal sealed class LuaLanguageServer : IDisposable
         {
             // An explicit reindex also refreshes library stub folders from disk, so
             // editing host-API declarations needs no restart.
-            _workspace.ReloadLibraryFolders();
-            await _workspace.ReindexNowAsync(cancellationToken).ConfigureAwait(false);
+            await _workspace.ReloadLibraryFoldersAsync(cancellationToken).ConfigureAwait(false);
+            await Task.Run(() => _workspace.ReindexNowAsync(cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            // Editors reopen buffers concurrently with restart. If an overlay
+            // superseded our round, wait for its replacement before reporting counts.
+            if (_workspace.GetCurrentSnapshot() is null)
+            {
+                await _workspace.WaitForScheduledIndexAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
+        var snapshot = _workspace.GetSnapshot();
         return new JsonObject
         {
-            ["modules"] = _workspace.GetSnapshot()?.Modules.Length ?? 0,
-            ["references"] = _workspace.GetSnapshot()?.Metrics.IndexedReferenceCount ?? 0,
+            ["modules"] = snapshot?.Modules.Length ?? 0,
+            ["references"] = snapshot?.Metrics.IndexedReferenceCount ?? 0,
         };
     }
 
@@ -561,16 +606,11 @@ internal sealed class LuaLanguageServer : IDisposable
 
     private JsonObject VirtualHostDocument()
     {
-        var snapshot = _workspace.GetSnapshot();
-        var lines = snapshot?.ExportGraph.Symbols.Where(static symbol => symbol.IsExternal)
-            .OrderBy(static symbol => symbol.ModuleName, StringComparer.Ordinal)
-            .ThenBy(static symbol => symbol.Path, StringComparer.Ordinal)
-            .Select(static symbol => $"{symbol.ModuleName}.{symbol.Path}: {symbol.Type.DisplayName}") ?? [];
         return new JsonObject
         {
             ["uri"] = "lunil-host:/contract.lua",
             ["languageId"] = "lua",
-            ["text"] = string.Join('\n', lines),
+            ["text"] = _workspace.HostStub ?? "-- No host contract is configured.\n",
         };
     }
 
@@ -590,59 +630,70 @@ internal sealed class LuaLanguageServer : IDisposable
     /// </summary>
     private async Task PublishProgressAsync(LuaWorkspaceProgress progress)
     {
-        const string token = "lunil-workspace-index";
-        try
-        {
-            await _progressGate.WaitAsync().ConfigureAwait(false);
-        }
-        catch (ObjectDisposedException)
+        if (!_clientReady || _shutdown)
         {
             return;
         }
 
+        await _progressGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var status = _workspace.GetIndexStatus();
-            await _connection.SendNotificationAsync(
-                "lunil/indexProgress",
+            // Avoid enumerating every file and allocating status lists on every tick.
+            var completed = progress.Phase == LuaWorkspaceProgressPhase.Completed;
+            var status = completed ? _workspace.GetIndexStatus(includeFiles: false) :
+                new JsonObject { ["excluded"] = _workspace.ExcludedCount };
+            await _connection.SendNotificationAsync("lunil/indexProgress",
                 BuildIndexProgressPayload(progress, status)).ConfigureAwait(false);
 
-            if (!_progressReady)
+            if (!_supportsWorkDoneProgress)
             {
                 return;
             }
 
-            if (_progressPhase != progress.Phase)
+            if (completed)
             {
-                if (_progressPhase is not null)
+                if (_progressToken is not null)
                 {
-                    await _connection.SendNotificationAsync("$/progress", new JsonObject
-                    {
-                        ["token"] = token,
-                        ["value"] = new JsonObject { ["kind"] = "end", ["message"] = _progressPhase + " complete" },
-                    }).ConfigureAwait(false);
+                    await SendProgressAsync(new JsonObject { ["kind"] = "end" }).ConfigureAwait(false);
+                    _progressToken = null;
                 }
 
-                _progressPhase = progress.Phase;
-                await _connection.SendNotificationAsync("$/progress", new JsonObject
+                return;
+            }
+
+            if (_progressToken is null)
+            {
+                var token = $"lunil-workspace-index-{++_progressSequence}";
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_exit.Token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                try
                 {
-                    ["token"] = token,
-                    ["value"] = new JsonObject { ["kind"] = "begin", ["title"] = "Lunil " + progress.Phase },
+                    await _connection.SendRequestAsync("window/workDoneProgress/create",
+                        new JsonObject { ["token"] = token }, timeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is JsonRpcException or OperationCanceledException)
+                {
+                    _supportsWorkDoneProgress = false;
+                    return;
+                }
+
+                _progressToken = token;
+                await SendProgressAsync(new JsonObject
+                {
+                    ["kind"] = "begin",
+                    ["title"] = "Lunil",
                 }).ConfigureAwait(false);
             }
 
-            var percentage = progress.TotalWorkItems == 0 ? 100 :
-                (int)Math.Min(100, 100L * progress.CompletedWorkItems / progress.TotalWorkItems);
-            await _connection.SendNotificationAsync("$/progress", new JsonObject
+            await SendProgressAsync(new JsonObject
             {
-                ["token"] = token,
-                ["value"] = new JsonObject
-                {
-                    ["kind"] = "report",
-                    ["percentage"] = percentage,
-                    ["message"] = $"{progress.CompletedWorkItems}/{progress.TotalWorkItems}",
-                },
+                ["kind"] = "report",
+                ["message"] = $"{progress.Phase} {progress.CompletedWorkItems}/{progress.TotalWorkItems}",
             }).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is ObjectDisposedException or OperationCanceledException or IOException)
+        {
+            // The connection was closed during a background index round.
         }
         finally
         {
@@ -672,7 +723,7 @@ internal sealed class LuaLanguageServer : IDisposable
         var ledgerFailed = (int?)status["failed"] ?? 0;
         var ledgerInProgress = (int?)status["inProgress"] ?? 0;
         var ledgerPending = (int?)status["pending"] ?? 0;
-        var inRound = progress.TotalWorkItems > 0;
+        var inRound = progress.TotalWorkItems > 0 && progress.Phase != LuaWorkspaceProgressPhase.Completed;
         return new JsonObject
         {
             ["phase"] = progress.Phase.ToString(),
@@ -689,21 +740,8 @@ internal sealed class LuaLanguageServer : IDisposable
         };
     }
 
-    private async Task CreateProgressTokenAsync()
-    {
-        try
-        {
-            _ = await _connection.SendRequestAsync("window/workDoneProgress/create", new JsonObject
-            {
-                ["token"] = "lunil-workspace-index",
-            }, _exit.Token).ConfigureAwait(false);
-            _progressReady = true;
-        }
-        catch (Exception exception) when (exception is JsonRpcException or OperationCanceledException)
-        {
-            _progressReady = false;
-        }
-    }
+    private Task SendProgressAsync(JsonObject value) => _connection.SendNotificationAsync("$/progress",
+        new JsonObject { ["token"] = _progressToken, ["value"] = value });
 
     private static Uri GetUri(JsonElement parameters) => LanguageServerWorkspace.CanonicalUri(new(
         parameters.GetProperty("textDocument").GetProperty("uri").GetString()!,

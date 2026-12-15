@@ -18,6 +18,7 @@ public sealed class LuaWorkspace : IDisposable
 {
     private readonly LuaFrontEndSession _frontEnd;
     private readonly ILuaModuleResolver? _resolver;
+    private WeakReference<LuaWorkspaceCompactSnapshot>? _previousCompact;
     private readonly WorkspaceDiskCache? _diskCache;
     private readonly AsyncLocal<bool> _analysisOnly = new();
     private readonly AsyncLocal<LuaWorkspaceCompactSnapshot.StreamingBuilder?> _compactBuilder = new();
@@ -116,10 +117,6 @@ public sealed class LuaWorkspace : IDisposable
         try
         {
             _ = await AnalyzeAsync(roots, externallyProvidedModules, cancellationToken).ConfigureAwait(false);
-            // Reusable projections of this build back the next one's fast path.
-            _lastContributions = builder.Snapshot?.Contributions ??
-                ImmutableDictionary<string, LuaWorkspaceCompactSnapshot.ModuleContribution>.Empty
-                    .WithComparers(StringComparer.Ordinal);
             return builder.Snapshot ??
                 throw new InvalidOperationException("Compact workspace construction did not complete.");
         }
@@ -180,6 +177,12 @@ public sealed class LuaWorkspace : IDisposable
                 Options.MaximumPendingWorkItems);
             var compactBuilder = _compactBuilder.Value;
             var compactMode = compactBuilder is not null;
+            if (compactBuilder is not null && _previousCompact is not null &&
+                _previousCompact.TryGetTarget(out var previousSnapshot) &&
+                ReferenceEquals(previousSnapshot.Contributions, _lastContributions))
+            {
+                compactBuilder.Previous = previousSnapshot;
+            }
             var diagnostics = new List<LuaWorkspaceDiagnostic>();
             var documents = new Dictionary<string, LuaWorkspaceDocument>(StringComparer.Ordinal);
             var sourceOwners = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -216,12 +219,7 @@ public sealed class LuaWorkspace : IDisposable
                 }
                 var batch = await RunBoundedAsync(
                     batchNames,
-                    async moduleName =>
-                    {
-                        var document = documents[moduleName];
-                        return await GetDiscoveryAsync(document, cancellationToken)
-                            .ConfigureAwait(false);
-                    },
+                    moduleName => Task.FromResult(GetDiscovery(documents[moduleName], cancellationToken)),
                     operation,
                     cancellationToken).ConfigureAwait(false);
 
@@ -431,6 +429,7 @@ public sealed class LuaWorkspace : IDisposable
                     // All modules in a chunk see the same global snapshot; one
                     // fingerprint covers the chunk and keeps the cache key sound.
                     var globalsFingerprint = HashWorkspaceGlobals(workspaceGlobals);
+                    var chunkGlobals = workspaceGlobals.ToImmutableDictionary(StringComparer.Ordinal);
                     var chunkResults = await RunComponentBoundedAsync(
                         chunk,
                         componentId => AnalyzeComponentAsync(
@@ -440,7 +439,7 @@ public sealed class LuaWorkspace : IDisposable
                             exportSnapshot,
                             operation,
                             cancellationToken,
-                            workspaceGlobals.ToImmutableDictionary(StringComparer.Ordinal),
+                            chunkGlobals,
                             globalsFingerprint),
                         operation,
                         cancellationToken).ConfigureAwait(false);
@@ -605,12 +604,20 @@ public sealed class LuaWorkspace : IDisposable
             };
             if (compactMode)
             {
-                compactBuilder!.Build(
+                var snapshot = compactBuilder!.Build(
                     graph,
                     filteredDiagnostics,
                     metrics,
                     (completed, total) => ReportProgress(
                         LuaWorkspaceProgressPhase.Indexing, completed, total));
+                // Publish while the operation is still serialized. A later round
+                // must never observe another round's half-published projections.
+                lock (_cacheLock)
+                {
+                    _lastContributions = snapshot.Contributions;
+                    _previousCompact = new(snapshot);
+                }
+
                 ReportProgress(LuaWorkspaceProgressPhase.Completed, currentKeys.Count, currentKeys.Count);
                 return new LuaWorkspaceResult(graph, [], filteredDiagnostics, metrics);
             }
@@ -663,6 +670,7 @@ public sealed class LuaWorkspace : IDisposable
                 _previousModuleKeys.Clear();
                 _previousSummaries.Clear();
                 _discoverySummaries.Clear();
+                _previousCompact = null;
                 _lastContributions = ImmutableDictionary<string, LuaWorkspaceCompactSnapshot.ModuleContribution>.Empty
                     .WithComparers(StringComparer.Ordinal);
             }
@@ -749,7 +757,7 @@ public sealed class LuaWorkspace : IDisposable
         _operationGate.Dispose();
     }
 
-    private async Task<DiscoveryEntry> GetDiscoveryAsync(
+    private DiscoveryEntry GetDiscovery(
         LuaWorkspaceDocument document,
         CancellationToken cancellationToken)
     {
@@ -766,6 +774,15 @@ public sealed class LuaWorkspace : IDisposable
             }
         }
 
+        // DependencyExtractor only accepts calls to a global identifier spelled
+        // "require". A negative byte search proves there are no such calls. All
+        // positive matches still go through the binder, including comments, aliases
+        // and shadowed locals. Analysis will bind once on a cache miss.
+        if (_compactBuilder.Value is not null && document.Source.Text.AsSpan().IndexOf("require"u8) < 0)
+        {
+            return new DiscoveryEntry(document, contentHash, null, []);
+        }
+
         var key = HashText($"discovery-v1\n{document.Module.Name}\n{document.SourceIdentity}\n{contentHash}");
         lock (_cacheLock)
         {
@@ -777,12 +794,11 @@ public sealed class LuaWorkspace : IDisposable
             _discoveryCache.Remove(key);
         }
 
-        var snapshot = await Task.Run(
-            () => _frontEnd.Process(
-                document.Source,
-                LuaFrontEndStage.Binding,
-                cancellationToken: cancellationToken),
-            cancellationToken).ConfigureAwait(false);
+        // Discovery runs on a bounded worker already.
+        var snapshot = _frontEnd.Process(
+            document.Source,
+            LuaFrontEndStage.Binding,
+            cancellationToken: cancellationToken);
         var entry = new DiscoveryEntry(
             document,
             contentHash,
@@ -909,6 +925,29 @@ public sealed class LuaWorkspace : IDisposable
         ImmutableDictionary<string, LuaType>? workspaceGlobals = null,
         string workspaceGlobalsFingerprint = "")
     {
+        // Acyclic singletons are already running on a bounded component worker.
+        // A host summary needs the binding model for its cache key, but ordinary
+        // modules need no syntax or binding work until both cache lookups miss.
+        if (!component.IsCyclic && component.Modules.Length == 1 && Options.HostContract is null)
+        {
+            operation.ObservePending(1);
+            await operation.Scheduler.WaitAsync(cancellationToken).ConfigureAwait(false);
+            operation.EnterWorker();
+            try
+            {
+                var result = AnalyzeModule(
+                    discoveries[component.Modules[0].Name], dependencies,
+                    ImmutableHashSet<string>.Empty, ImmutableDictionary<string, ExportValue>.Empty,
+                    externalExports, 1, operation, cancellationToken, workspaceGlobals, workspaceGlobalsFingerprint);
+                return new ComponentAnalysis(component.Id, [result], [], 1);
+            }
+            finally
+            {
+                operation.ExitWorker();
+                operation.Scheduler.Release();
+            }
+        }
+
         var componentDiscoveries = await RunBoundedAsync(
             component.Modules,
             async module => await EnsureFrontEndSnapshotAsync(
@@ -940,7 +979,7 @@ public sealed class LuaWorkspace : IDisposable
             var iterationExports = currentExports.ToImmutableDictionary(StringComparer.Ordinal);
             var analyzed = await RunBoundedAsync(
                 component.Modules,
-                module => AnalyzeModuleAsync(
+                module => Task.FromResult(AnalyzeModule(
                     discoveriesByName[module.Name],
                     dependencies.Where(dependency => dependency.Source == module).ToImmutableArray(),
                     componentNames,
@@ -950,7 +989,7 @@ public sealed class LuaWorkspace : IDisposable
                     operation,
                     cancellationToken,
                     workspaceGlobals,
-                    workspaceGlobalsFingerprint),
+                    workspaceGlobalsFingerprint)),
                 operation,
                 cancellationToken).ConfigureAwait(false);
             final = analyzed.OrderBy(static module => module.Result.Identity.Name, StringComparer.Ordinal)
@@ -1006,7 +1045,7 @@ public sealed class LuaWorkspace : IDisposable
         return new ComponentAnalysis(component.Id, widened, [diagnostic], fixedPointIterations);
     }
 
-    private async Task<ModuleAnalysis> AnalyzeModuleAsync(
+    private ModuleAnalysis AnalyzeModule(
         DiscoveryEntry discovery,
         ImmutableArray<LuaModuleDependency> dependencies,
         ImmutableHashSet<string> componentNames,
@@ -1128,15 +1167,14 @@ public sealed class LuaWorkspace : IDisposable
                 ExternalGlobals = effectiveGlobals,
             };
         var analysisOnly = _analysisOnly.Value;
-        var compilation = await Task.Run(
-            () => CreateCompilationResult(_frontEnd.Advance(
-                discovery.FrontEndSnapshot ??
-                    throw new InvalidOperationException("Binding snapshot was not materialized."),
-                analysisOnly ? LuaFrontEndStage.Analysis : LuaFrontEndStage.Verification,
-                analysisEnvironment,
-                cancellationToken),
-                analysisOnly),
-            cancellationToken).ConfigureAwait(false);
+        // Both callers run inside the bounded thread-pool scheduler. Keep the
+        // binding and analysis stages on that worker to avoid a second dispatch.
+        cancellationToken.ThrowIfCancellationRequested();
+        var stage = analysisOnly ? LuaFrontEndStage.Analysis : LuaFrontEndStage.Verification;
+        var advanced = discovery.FrontEndSnapshot is { } bound
+            ? _frontEnd.Advance(bound, stage, analysisEnvironment, cancellationToken)
+            : _frontEnd.Process(discovery.Document.Source, stage, analysisEnvironment, cancellationToken);
+        var compilation = CreateCompilationResult(advanced, analysisOnly);
         var exportedType = GetExportedType(compilation);
         var result = PopulateSummaryHashes(new LuaWorkspaceModuleResult(
             discovery.Document.Module,

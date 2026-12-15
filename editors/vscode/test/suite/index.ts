@@ -75,29 +75,51 @@ export async function run(): Promise<void> {
   const cleared = await vscode.commands.executeCommand<{ cleared: boolean }>('lunil.clearCache');
   assert.equal(cleared.cleared, true);
 
-  const hostContractPath = vscode.Uri.joinPath(
-    vscode.workspace.workspaceFolders![0]!.uri,
-    'host-contract.json'
-  ).fsPath;
+  const scratch = await vscode.workspace.openTextDocument({
+    language: 'lua',
+    content: "local n = 1\nn = n + 1\nreturn string.sub('a,b', math.min(1, 2), n)"
+  });
+  const help = await vscode.commands.executeCommand<vscode.SignatureHelp>(
+    'vscode.executeSignatureHelpProvider', scratch.uri, new vscode.Position(2, scratch.lineAt(2).text.length - 2));
+  assert.ok(help?.signatures.some(signature => signature.label.startsWith('string.sub(')));
+  assert.equal(help.activeParameter, 2);
+  const highlights = await vscode.commands.executeCommand<vscode.DocumentHighlight[]>(
+    'vscode.executeDocumentHighlights', scratch.uri, new vscode.Position(1, 0));
+  assert.equal(highlights.filter(item => item.kind === vscode.DocumentHighlightKind.Write).length, 2);
+  assert.equal(highlights.filter(item => item.kind === vscode.DocumentHighlightKind.Read).length, 2);
+
+  const hostContractPath = '${workspaceFolder}/host-contract.json';
   const configuration = vscode.workspace.getConfiguration('lunil');
-  await configuration.update(
-    'hostContractPath',
-    hostContractPath,
-    vscode.ConfigurationTarget.Workspace
-  );
-  reindex = await vscode.commands.executeCommand<{ modules: number }>('lunil.reindexWorkspace');
-  assert.ok(reindex, 'The language server must accept requests after settings invalidation.');
-  await vscode.commands.executeCommand('lunil.showHostContract');
-  const hostDocument = vscode.workspace.textDocuments.find(
-    candidate => candidate.uri.scheme === 'lunil-host'
-  );
-  assert.ok(hostDocument, 'The virtual host contract document must be opened.');
-  assert.match(hostDocument.getText(), /game\.run/);
-  await configuration.update(
-    'hostContractPath',
-    undefined,
-    vscode.ConfigurationTarget.Workspace
-  );
+  const oldVersion = configuration.inspect<string>('languageVersion')?.workspaceValue;
+  const oldContract = configuration.inspect<string>('hostContractPath')?.workspaceValue;
+  try {
+    await configuration.update('languageVersion', '5.5', vscode.ConfigurationTarget.Workspace);
+    const keywords = await vscode.commands.executeCommand<vscode.CompletionList>(
+      'vscode.executeCompletionItemProvider', document.uri, new vscode.Position(1, 7));
+    assert.ok(keywords.items.some(item => item.label === 'global'));
+    await configuration.update(
+      'hostContractPath',
+      hostContractPath,
+      vscode.ConfigurationTarget.Workspace
+    );
+    reindex = await vscode.commands.executeCommand<{ modules: number }>('lunil.reindexWorkspace');
+    assert.ok(reindex, 'The language server must accept requests after settings invalidation.');
+    await vscode.commands.executeCommand('lunil.showHostContract');
+    const hostDocument = vscode.workspace.textDocuments.find(
+      candidate => candidate.uri.scheme === 'lunil-host'
+    );
+    assert.ok(hostDocument, 'The virtual host contract document must be opened.');
+    assert.match(hostDocument.getText(), /game\.run/);
+    await vscode.commands.executeCommand('lunil.restartServer');
+    const restarted = await vscode.commands.executeCommand<{ modules: number }>('lunil.reindexWorkspace');
+    assert.ok(restarted.modules >= 1);
+    const restored = await vscode.commands.executeCommand<vscode.CompletionList>(
+      'vscode.executeCompletionItemProvider', document.uri, new vscode.Position(1, 7));
+    assert.ok(restored.items.some(item => item.label === 'global'));
+  } finally {
+    await configuration.update('languageVersion', oldVersion, vscode.ConfigurationTarget.Workspace);
+    await configuration.update('hostContractPath', oldContract, vscode.ConfigurationTarget.Workspace);
+  }
   assert.ok(
     process.memoryUsage().heapUsed <= 100 * 1024 * 1024,
     `Extension host retained JS heap must remain within 100 MiB, observed ${process.memoryUsage().heapUsed}.`

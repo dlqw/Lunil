@@ -21,15 +21,15 @@ internal static class LanguageServerMemoryBudget
     /// working set, so this budget stays the smallest of the three.
     /// </summary>
     public static long WorkspaceCacheBytes { get; } =
-        Scale(TotalAvailableBytes, divisor: 24, floor: 64L * 1024 * 1024, cap: 512L * 1024 * 1024);
+        Scale(TotalAvailableBytes, divisor: 32, floor: 64L * 1024 * 1024, cap: 128L * 1024 * 1024);
 
     /// <summary>Closed-document source residency, the largest steady-state share.</summary>
     public static long DocumentResidencyBytes { get; } =
-        Scale(TotalAvailableBytes, divisor: 10, floor: 96L * 1024 * 1024, cap: 1024L * 1024 * 1024);
+        Scale(TotalAvailableBytes, divisor: 16, floor: 96L * 1024 * 1024, cap: 256L * 1024 * 1024);
 
     /// <summary>Cached single-document analyses backing hover, completion, and navigation.</summary>
     public static long AnalysisCacheBytes { get; } =
-        Scale(TotalAvailableBytes, divisor: 12, floor: 96L * 1024 * 1024, cap: 1024L * 1024 * 1024);
+        Scale(TotalAvailableBytes, divisor: 20, floor: 96L * 1024 * 1024, cap: 192L * 1024 * 1024);
 
     private static long DetermineTotalAvailableBytes()
     {

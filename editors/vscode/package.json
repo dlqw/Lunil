@@ -2,7 +2,7 @@
   "name": "lunil-lua",
   "displayName": "Lunil Lua",
   "description": "Lua language intelligence powered by Lunil's parser, semantic analysis, workspace index, and host contracts.",
-  "version": "0.22.0",
+  "version": "0.22.1",
   "publisher": "dlqw",
   "license": "MIT",
   "engines": {
@@ -140,6 +140,10 @@
     ],
     "commands": [
       {
+        "command": "lunil.showMenu",
+        "title": "Lunil: Show Language Server Menu"
+      },
+      {
         "command": "lunil.restartServer",
         "title": "Lunil: Restart Language Server"
       },
@@ -183,19 +187,20 @@
       {
         "command": "lunil.searchEverywhere",
         "key": "ctrl+alt+n",
-        "mac": "cmd+alt+n"
+        "mac": "cmd+alt+n",
+        "when": "editorTextFocus && editorLangId == lua"
       },
       {
         "command": "lunil.classHierarchy",
         "key": "ctrl+alt+h",
         "mac": "cmd+alt+h",
-        "when": "editorTextFocus"
+        "when": "editorTextFocus && editorLangId == lua"
       },
       {
         "command": "lunil.findUsages",
         "key": "ctrl+alt+f7",
         "mac": "cmd+alt+f7",
-        "when": "editorTextFocus"
+        "when": "editorTextFocus && editorLangId == lua"
       }
     ],
     "menus": {
@@ -215,6 +220,14 @@
     "configuration": {
       "title": "Lunil",
       "properties": {
+        "lunil.languageVersion": {
+          "type": "string",
+          "enum": ["5.1", "5.2", "5.3", "5.4", "5.5"],
+          "default": "5.4",
+          "scope": "window",
+          "order": 0,
+          "description": "Lua grammar used for open documents and the workspace index. Changes take effect without a restart."
+        },
         "lunil.server.path": {
           "type": "string",
           "default": "",
@@ -259,8 +272,10 @@
         },
         "lunil.server.suppressedDiagnosticCodes": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^LUA[0-9]{4}$"
           },
           "default": [],
           "scope": "window",
@@ -270,14 +285,14 @@
         "lunil.hostContractPath": {
           "type": "string",
           "default": "",
-          "scope": "resource",
+          "scope": "window",
           "order": 5,
-          "markdownDescription": "Path to a versioned Lunil host analysis contract exported by a C++, C#, Unity, Godot, or other host. See **Lunil: Show Virtual Host Contract** to inspect the indexed surface."
+          "markdownDescription": "Path to a Lunil host contract. Relative paths and `${workspaceFolder}` use the first workspace folder. See **Lunil: Show Virtual Host Contract** to inspect the indexed surface."
         },
         "lunil.hostContractJson": {
           "type": "string",
           "default": "",
-          "scope": "resource",
+          "scope": "window",
           "order": 6,
           "description": "Inline host analysis contract JSON. This takes precedence over hostContractPath."
         },
@@ -287,7 +302,7 @@
             "type": "string"
           },
           "default": [],
-          "scope": "resource",
+          "scope": "window",
           "order": 7,
           "markdownDescription": "Read-only folders with Lua declaration stubs (`---@meta` files) describing globals and classes injected by a host at runtime (C++, C#, Unity, Godot, game engines). Relative paths resolve against the first workspace folder. Editing stubs takes effect after **Lunil: Reindex Workspace**."
         },
@@ -297,7 +312,7 @@
             "type": "string"
           },
           "default": [],
-          "scope": "resource",
+          "scope": "window",
           "order": 8,
           "markdownDescription": "Directory roots (relative to the first workspace folder) used to resolve `require` strings to modules. A require like `Utils.HttpUtils` resolves to `<root>/Utils/HttpUtils.lua` under the first root that contains it — for example `scripts/client`. Leave empty to require exact module identities. Applies after re-indexing."
         },
@@ -307,14 +322,14 @@
             "type": "string"
           },
           "default": [],
-          "scope": "resource",
+          "scope": "window",
           "order": 8,
           "markdownDescription": "Glob patterns of Lua files excluded from workspace indexing and analysis — for example `data/**`, `**/*.data.lua`, or `assets/{configs,tables}/**`. Patterns match workspace-relative paths (`/`-separated); a pattern without a separator matches the file name in any directory. Excluded files are not read into memory and requires that name them resolve as untyped; open one in the editor to analyze it anyway. Matching is case-insensitive."
         },
         "lunil.analysis.autoDetectDataFiles": {
           "type": "boolean",
           "default": true,
-          "scope": "resource",
+          "scope": "window",
           "order": 9,
           "markdownDescription": "Automatically keep generated data files (very large table literals of keys, strings, and numbers with no functions or control flow) out of workspace indexing. Detected files appear under **Lunil: Show Index Status**; use `lunil.analysis.exclude` to exclude more paths or tighten this automatically."
         },
@@ -345,7 +360,7 @@
             ]
           },
           "default": [],
-          "scope": "resource",
+          "scope": "window",
           "order": 10,
           "markdownDescription": "Global functions that define classes: `local X = factory(\"Name\", Base, ...)`. The string-literal first argument names the class, so hover shows the class, member writes (`function X:Method()`) define methods, `X.new()` produces instances, and member lookup walks base classes (subclass overrides win). Set `baseArguments: true` for inheritance factories such as `class` — its arguments after the name are base classes; plain factories like `singleton(\"Name\")` or `defineView(\"Name\")` omit it. Applies after re-indexing."
         },

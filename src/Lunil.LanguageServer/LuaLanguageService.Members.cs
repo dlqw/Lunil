@@ -23,10 +23,7 @@ internal sealed partial class LuaLanguageService
 
     /// <summary>Shortest unified reference whose span contains the offset.</summary>
     private static LuaCodeReference? FindCodeReference(LanguageDocumentAnalysis analysis, int offset) =>
-        analysis.Compilation.SemanticModel.UnifiedReferences
-            .Where(reference => Contains(reference.Span, offset))
-            .OrderBy(static reference => reference.Span.Length)
-            .FirstOrDefault();
+        ServiceCaches.Get(analysis).CodeAt(offset);
 
     private static bool IsNamedMember(LuaCodeReference reference) =>
         reference.Kind is LuaReferenceKind.Member or LuaReferenceKind.Index &&
@@ -44,6 +41,53 @@ internal sealed partial class LuaLanguageService
         private LanguageDocumentAnalysis? _owner;
         private Dictionary<int, LuaType>? _symbolTypes;
         private ImmutableArray<RequireCall> _requireCalls;
+        private Dictionary<int, string>? _aliases;
+        private SpanIndex<LuaNameReference>? _lexical;
+        private SpanIndex<LuaCodeReference>? _code;
+        private ILookup<int, LuaSymbol>? _declarations;
+
+        public LuaNameReference? ReferenceAt(int offset, bool startsHere = false)
+        {
+            lock (_gate)
+            {
+                _lexical ??= new(_owner!.Compilation.SemanticModel.References, static item => item.Span);
+                return _lexical.At(offset, startsHere);
+            }
+        }
+
+        public LuaCodeReference? CodeAt(int offset)
+        {
+            lock (_gate)
+            {
+                _code ??= new(_owner!.Compilation.SemanticModel.UnifiedReferences, static item => item.Span);
+                return _code.At(offset);
+            }
+        }
+
+        public ILookup<int, LuaSymbol> Declarations
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _declarations ??= _owner!.Compilation.SemanticModel.Symbols
+                        .Where(static symbol => symbol.Kind is not (LuaSymbolKind.Environment or LuaSymbolKind.GlobalWildcard)
+                            && symbol.Name.Length > 0)
+                        .ToLookup(static symbol => symbol.DeclaringSpan.Start);
+                }
+            }
+        }
+
+        public Dictionary<int, string> Aliases
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _aliases ??= BuildRequireAliasesUncached(_owner!);
+                }
+            }
+        }
 
         public static ServiceCaches Get(LanguageDocumentAnalysis analysis)
         {
@@ -54,7 +98,9 @@ internal sealed partial class LuaLanguageService
             }
 
             return caches;
-        }        /// <summary>Symbol id to its inferred type; replaces a linear scan per lookup.</summary>
+        }
+
+        /// <summary>Symbol id to its inferred type; replaces a linear scan per lookup.</summary>
         public Dictionary<int, LuaType> SymbolTypes
         {
             get
@@ -482,7 +528,10 @@ internal sealed partial class LuaLanguageService
     }
 
     /// <summary>Maps lexical symbols assigned from require() to the required module name.</summary>
-    private static Dictionary<int, string> BuildRequireAliases(LanguageDocumentAnalysis analysis)
+    private static Dictionary<int, string> BuildRequireAliases(LanguageDocumentAnalysis analysis) =>
+        ServiceCaches.Get(analysis).Aliases;
+
+    private static Dictionary<int, string> BuildRequireAliasesUncached(LanguageDocumentAnalysis analysis)
     {
         var result = new Dictionary<int, string>();
         foreach (var require in FindRequireCalls(analysis))
@@ -506,11 +555,8 @@ internal sealed partial class LuaLanguageService
             return null;
         }
 
-        var reference = analysis.Compilation.SemanticModel.References
-            .Where(item => item.Span.Start == receiverSpan.Start && item.Span.End <= receiverSpan.End)
-            .OrderBy(static item => item.Span.Length)
-            .FirstOrDefault();
-        return reference?.Symbol;
+        var reference = ServiceCaches.Get(analysis).ReferenceAt(receiverSpan.Start, startsHere: true);
+        return reference?.Span.End <= receiverSpan.End ? reference.Symbol : null;
     }
 
     private sealed record MemberDefinition(Uri Uri, LspRange Range, string Detail);
@@ -860,12 +906,9 @@ internal sealed partial class LuaLanguageService
 
         // Receiver unresolved (chained or dynamic): treat like definition's unique-export
         // fallback.
-        var unique = snapshot.ExportGraph.Symbols.Where(symbol =>
-            !symbol.IsExternal &&
-            (symbol.Path == name || symbol.Path.EndsWith("." + name, StringComparison.Ordinal))).ToArray();
-        if (unique is { Length: 1 })
+        if (Exports(snapshot).Unique(name) is { } unique)
         {
-            yield return new MemberExportResolution(unique[0], unique[0].ModuleName);
+            yield return new MemberExportResolution(unique, unique.ModuleName);
         }
     }
 
@@ -874,7 +917,7 @@ internal sealed partial class LuaLanguageService
     /// the workspace: the module's own exports first, then the modules declaring each
     /// base class, so inherited members resolve where they are defined.
     /// </summary>
-    private static IEnumerable<MemberExportResolution> FindChainExports(
+    private IEnumerable<MemberExportResolution> FindChainExports(
         ImmutableArray<WorkspaceClassDeclaration> classDeclarations,
         LuaWorkspaceCompactSnapshot snapshot,
         string moduleName,
@@ -910,6 +953,12 @@ internal sealed partial class LuaLanguageService
         ImmutableDictionary<string, string>? runtimeClassModules = null,
         ImmutableDictionary<string, ImmutableArray<string>>? mixins = null)
     {
+        if (classDeclarations.IsEmpty && runtimeClassModules is not { Count: > 0 })
+        {
+            if (maximumHops > 0) yield return moduleName;
+            yield break;
+        }
+
         var classesByModule = classDeclarations
             .GroupBy(static item => item.ModuleName, StringComparer.Ordinal)
             .ToDictionary(
@@ -1002,16 +1051,23 @@ internal sealed partial class LuaLanguageService
         }
     }
 
-    private static LuaWorkspaceExportSymbol? FindExportSymbolIn(
+    private LuaWorkspaceExportSymbol? FindExportSymbolIn(
         LuaWorkspaceCompactSnapshot snapshot,
         string moduleName,
         string memberName)
     {
-        return snapshot.ExportGraph.Symbols.FirstOrDefault(symbol =>
-            !symbol.IsExternal &&
-            string.Equals(symbol.ModuleName, moduleName, StringComparison.Ordinal) &&
-            (symbol.Path == memberName ||
-             symbol.Path.EndsWith("." + memberName, StringComparison.Ordinal)));
+        foreach (var symbol in Exports(snapshot).InModule(moduleName))
+        {
+            var path = symbol.Path.AsSpan();
+            if (path.SequenceEqual(memberName) ||
+                path.Length > memberName.Length && path[^(memberName.Length + 1)] == '.' &&
+                path.EndsWith(memberName, StringComparison.Ordinal))
+            {
+                return symbol;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>The identifier a member reference's receiver names, when simple (`string`).</summary>
@@ -1242,7 +1298,8 @@ internal sealed partial class LuaLanguageService
         // Stdlib library tables (`string.format`, `math.floor`) and host globals declared
         // by library stubs (`Game.connect`) are known globals whose members carry
         // annotated signatures.
-        if (GetReceiverName(analysis, member) is { } globalReceiver &&
+        if (ResolveReceiverSymbol(analysis, member) is null or { Kind: LuaSymbolKind.Environment or LuaSymbolKind.Global } &&
+            GetReceiverName(analysis, member) is { } globalReceiver &&
             workspace.TryGetKnownGlobalType(globalReceiver, out var libraryType))
         {
             foreach (var (memberName, memberType) in CollectTypeMembers(libraryType))
@@ -1359,159 +1416,4 @@ internal sealed partial class LuaLanguageService
                 break;
         }
     }
-
-    private sealed record CompletionContext(
-        ImmutableArray<(string Label, int Kind, string Detail, string SortText)> Items,
-        bool Handled);
-
-    /// <summary>
-    /// Detects cursor-sensitive completion contexts: member access after `.` or `:`
-    /// and module names inside require("...").
-    /// </summary>
-    private CompletionContext BuildContextualCompletion(
-        LanguageDocumentAnalysis analysis,
-        int byteOffset,
-        string textBeforeCursor)
-    {
-        var snapshot = workspace.GetSnapshot();
-
-        var requireMatch = RequireStringRegex().Match(textBeforeCursor);
-        if (requireMatch.Success)
-        {
-            if (snapshot is null)
-            {
-                return new CompletionContext([], true);
-            }
-
-            var builder = ImmutableArray.CreateBuilder<(string, int, string, string)>();
-            foreach (var module in snapshot.Modules)
-            {
-                builder.Add((module.Identity.Name, 9, "module", "0" + module.Identity.Name));
-            }
-
-            return new CompletionContext(builder.ToImmutable(), true);
-        }
-
-        var memberMatch = MemberAccessRegex().Match(textBeforeCursor);
-        if (!memberMatch.Success)
-        {
-            return new CompletionContext([], false);
-        }
-
-        var receiverName = memberMatch.Groups["receiver"].Value;
-        var separator = memberMatch.Groups["separator"].Value;
-        var methodsOnly = separator == ":";
-        var items = new Dictionary<string, (string Label, int Kind, string Detail, string SortText)>(
-            StringComparer.Ordinal);
-
-        var receiver = analysis.Compilation.SemanticModel.Symbols.FirstOrDefault(symbol =>
-            symbol.Name == receiverName);
-        if (receiver is null && workspace.TryGetKnownGlobalType(receiverName, out var stdlibType))
-        {
-            // Stdlib library tables (`table.`, `string.`) and host globals from library
-            // stubs have no lexical symbol; their members complete from declared types.
-            foreach (var (name, type) in CollectTypeMembers(stdlibType))
-            {
-                AddMemberItem(items, name, type, methodsOnly);
-            }
-
-            return new CompletionContext(
-                items.Values.OrderBy(static item => item.SortText, StringComparer.Ordinal).ToImmutableArray(),
-                true);
-        }
-
-        if (receiver is not null)
-        {
-            var aliases = BuildRequireAliases(analysis);
-            var resolvedModule = aliases.TryGetValue(receiver.Id, out var requestedModule)
-                ? workspace.ResolveRequireName(requestedModule)
-                : null;
-            if (resolvedModule is not null && snapshot is not null)
-            {
-                foreach (var chainModule in CollectChainModules(
-                             workspace.GetClassDeclarations(), resolvedModule,
-                             runtimeBases: workspace.GetRuntimeClassBases(),
-                             runtimeClassModules: workspace.GetRuntimeClassModules(),
-                             mixins: workspace.GetClassMixins()))
-                {
-                    foreach (var symbol in snapshot.ExportGraph.Symbols.Where(symbol =>
-                                 string.Equals(symbol.ModuleName, chainModule, StringComparison.Ordinal) &&
-                                 !symbol.Path.Contains('.', StringComparison.Ordinal)))
-                    {
-                        AddMemberItem(items, symbol.Path, symbol.Type, methodsOnly);
-                    }
-                }
-            }
-            else if (workspace.TryGetKnownGlobalType(receiverName, out var builtinLibraryType))
-            {
-                // Stdlib library tables and host-injected globals complete from their
-                // declared types (embedded definitions or library stubs).
-                foreach (var (name, type) in CollectTypeMembers(builtinLibraryType))
-                {
-                    AddMemberItem(items, name, type, methodsOnly);
-                }
-            }
-            else
-            {
-                // Class-typed receivers (annotation instances, class tables, loop
-                // variables over instance arrays) complete from their class's module
-                // chain; local structural shapes complete from their own fields.
-                var receiverType = GetType(analysis, receiver);
-                foreach (var (name, type) in CollectTypeMembers(receiverType))
-                {
-                    AddMemberItem(items, name, type, methodsOnly);
-                }
-
-                if (snapshot is not null)
-                {
-                    foreach (var candidate in ClassModuleNames(receiverType).Distinct(StringComparer.Ordinal))
-                    {
-                        foreach (var chainModule in CollectChainModules(
-                                     workspace.GetClassDeclarations(), candidate,
-                                     runtimeBases: workspace.GetRuntimeClassBases(),
-                                     runtimeClassModules: workspace.GetRuntimeClassModules(),
-                                     mixins: workspace.GetClassMixins()))
-                        {
-                            foreach (var symbol in snapshot.ExportGraph.Symbols.Where(symbol =>
-                                         string.Equals(symbol.ModuleName, chainModule, StringComparison.Ordinal) &&
-                                         !symbol.Path.Contains('.', StringComparison.Ordinal) &&
-                                         symbol.Path.Length > 0))
-                            {
-                                AddMemberItem(items, symbol.Path, symbol.Type, methodsOnly);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        return new CompletionContext(
-            items.Values.OrderBy(static item => item.SortText, StringComparer.Ordinal).ToImmutableArray(),
-            true);
-    }
-
-    private static void AddMemberItem(
-        Dictionary<string, (string Label, int Kind, string Detail, string SortText)> items,
-        string name,
-        LuaType? type,
-        bool methodsOnly)
-    {
-        if (methodsOnly && type is not (LuaFunctionType or LuaOverloadType))
-        {
-            return;
-        }
-
-        var isFunction = type is LuaFunctionType or LuaOverloadType;
-        items.TryAdd(name, (
-            name,
-            isFunction ? 3 : 5,
-            type?.DisplayName ?? "unknown",
-            (isFunction ? "0" : "1") + name));
-    }
-
-    [GeneratedRegex(@"require\s*\(\s*[""'][^""']*$")]
-    private static partial Regex RequireStringRegex();
-
-    [GeneratedRegex(@"(?<receiver>[A-Za-z_][A-Za-z0-9_]*)\s*(?<sep>[.:])\s*[A-Za-z0-9_]*$")]
-    private static partial Regex MemberAccessRegex();
 }

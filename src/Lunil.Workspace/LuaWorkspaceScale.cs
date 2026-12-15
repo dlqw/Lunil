@@ -2209,6 +2209,25 @@ public sealed class LuaWorkspaceCompactSnapshot
 
         public LuaWorkspaceCompactSnapshot? Snapshot { get; private set; }
 
+        // Defer a matching prefix until the first changed module. If all contributions
+        // match in order, the immutable string pool and all index shards are reusable.
+        internal LuaWorkspaceCompactSnapshot? Previous { get; set; }
+        private int _matchingPrefix;
+
+        private void MaterializePrefix()
+        {
+            if (Previous is not { } previous)
+            {
+                return;
+            }
+
+            Previous = null;
+            for (var i = 0; i < _matchingPrefix; i++)
+            {
+                AppendContribution(previous.Contributions[previous.Modules[i].Identity.Name]);
+            }
+        }
+
         /// <summary>Pending per-module segments, materialized into contributions at Build.</summary>
         private readonly List<PendingContribution> _pending = [];
 
@@ -2217,6 +2236,7 @@ public sealed class LuaWorkspaceCompactSnapshot
 
         public void AddModule(LuaWorkspaceModuleResult module, string cacheKey)
         {
+            MaterializePrefix();
             var moduleIndex = _modules.Count;
             _strings.BeginCapture();
             _modules.Add(new LuaWorkspaceCompactModule(
@@ -2292,6 +2312,20 @@ public sealed class LuaWorkspaceCompactSnapshot
         /// (re-export marking and call resolution) to redo against the fresh universe.
         /// </summary>
         public void ReuseModule(LuaWorkspaceCompactSnapshot.ModuleContribution contribution)
+        {
+            if (Previous is { } previous && _matchingPrefix < previous.Modules.Length &&
+                previous.Modules[_matchingPrefix].Identity.Name == contribution.ModuleName &&
+                ReferenceEquals(previous.Contributions.GetValueOrDefault(contribution.ModuleName), contribution))
+            {
+                _matchingPrefix++;
+                return;
+            }
+
+            MaterializePrefix();
+            AppendContribution(contribution);
+        }
+
+        private void AppendContribution(ModuleContribution contribution)
         {
             var moduleIndex = _modules.Count;
             _modules.Add(contribution.Module);
@@ -2407,6 +2441,31 @@ public sealed class LuaWorkspaceCompactSnapshot
             }
 
             ReportStep(0);
+            if (Previous is { } prior && _matchingPrefix == prior.Modules.Length)
+            {
+                // Keep fresh diagnostics, dependency resolution and cache accounting.
+                // No compiler models or parent-snapshot chain are retained.
+                var reusedMetrics = metrics with
+                {
+                    IndexedReferenceCount = prior.Metrics.IndexedReferenceCount,
+                    IndexedCallCount = prior.Metrics.IndexedCallCount,
+                    CompactResidentBytes = prior.Metrics.CompactResidentBytes,
+                };
+                Snapshot = new LuaWorkspaceCompactSnapshot(
+                    prior.Modules, graph, diagnostics, reusedMetrics, prior.ExportGraph, prior.CallBindings,
+                    prior._references, prior._memberReferences, prior._annotationReferences,
+                    prior._targetIndexes, prior._memberIndexes, prior._annotationIndexes,
+                    prior._globalIndexes, prior._callIndexes, prior._callbackIndexes,
+                    prior._persistenceIndexes, prior._strings, prior.EstimatedResidentBytes)
+                {
+                    Contributions = prior.Contributions,
+                    Globals = prior.Globals,
+                };
+                ReportStep(4);
+                return Snapshot;
+            }
+
+            MaterializePrefix();
             var hostProjection = WorkspaceSymbolGraphBuilder.Build([], _hostContract);
             _symbols.AddRange(hostProjection.Exports.Symbols.Select(InternSymbol));
             var lookup = _symbols

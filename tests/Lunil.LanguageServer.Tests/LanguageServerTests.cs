@@ -680,7 +680,14 @@ public sealed class LanguageServerTests
         var changes = rename!["changes"]!.AsObject();
         Assert.True(changes.Count >= 2, "the rename must edit every module that uses the global");
         var edits = changes.SelectMany(pair => pair.Value!.AsArray()).Count();
-        Assert.True(edits >= 4, $"expected every global use to be renamed, got {edits} edits");
+        Assert.Equal(4, edits);
+        var onlyUse = Assert.Single(changes[secondUri.AbsoluteUri]!.AsArray());
+        Assert.Equal(14, onlyUse!["range"]!["start"]!["character"]!.GetValue<int>());
+
+        workspace.Change(firstUri, 2, [new LspTextChange(null, "local newText = 1")]);
+        var exception = await Assert.ThrowsAsync<JsonRpcException>(() =>
+            service.RenameAsync(renameParameters, CancellationToken.None));
+        Assert.Equal(-32803, exception.Code);
     }
 
     [Fact]
@@ -1338,7 +1345,7 @@ public sealed class LanguageServerTests
         var completion = await service.CompletionAsync(Element(new
         {
             textDocument = new { uri = appUri.AbsoluteUri },
-            position = new { line = 1, character = 15 },
+            position = new { line = 1, character = "local x = Animal.".Length },
         }), CancellationToken.None);
         var labels = completion!["items"]!.AsArray()
             .Select(item => item!["label"]!.GetValue<string>()).ToArray();

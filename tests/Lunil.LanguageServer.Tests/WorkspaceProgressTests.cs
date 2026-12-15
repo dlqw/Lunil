@@ -26,16 +26,27 @@ public sealed class WorkspaceProgressTests
             }
 
             var events = new System.Collections.Concurrent.ConcurrentQueue<LuaWorkspaceProgress>();
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var workspace = new LanguageServerWorkspace();
             workspace.ProgressReported += progress =>
             {
                 events.Enqueue(progress);
+                if (progress.Phase == LuaWorkspaceProgressPhase.Completed)
+                {
+                    completed.TrySetResult();
+                }
+
                 return Task.CompletedTask;
             };
 
             workspace.Initialize([new Uri(root + Path.DirectorySeparatorChar)]);
-            await WaitForAsync(() => workspace.GetDocuments().Length == files);
-            await WaitForAsync(() => workspace.GetSnapshot() is not null);
+            // Completion can precede snapshot publication. Wait for both the
+            // notification and the scheduled reindex, without polling either.
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+            await completed.Task.WaitAsync(timeout.Token);
+            await workspace.WaitForWorkspaceSettledAsync(timeout.Token);
+            Assert.Equal(files, workspace.GetDocuments().Length);
+            Assert.NotNull(workspace.GetSnapshot());
 
             var loading = events.Where(static progress =>
                 progress.Phase == LuaWorkspaceProgressPhase.Loading).ToList();
@@ -66,15 +77,5 @@ public sealed class WorkspaceProgressTests
         {
             Directory.Delete(root, recursive: true);
         }
-    }
-
-    private static async Task WaitForAsync(Func<bool> condition)
-    {
-        for (var attempt = 0; attempt < 200 && !condition(); attempt++)
-        {
-            await Task.Delay(50);
-        }
-
-        Assert.True(condition());
     }
 }

@@ -50,6 +50,10 @@ internal sealed class ServerLocalization
 
     private bool IsChinese => _locale == LunilLocale.SimplifiedChinese;
 
+    public string SuppressLine(string code) => IsChinese
+        ? $"Lunil 将忽略这一行的 {code} 诊断。"
+        : $"Suppress {code} on this line";
+
     public string ModuleLabel => IsChinese ? "模块" : "Module";
 
     public string ExtendsLabel => IsChinese ? "继承" : "Extends";
