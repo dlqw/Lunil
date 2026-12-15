@@ -1960,7 +1960,9 @@ internal sealed class LanguageServerWorkspace : IDisposable
         }
     }
 
-    public Uri? GetUri(string moduleName)
+    // File names are available as soon as documents are loaded. Completion and
+    // navigation share this reverse index even while semantic indexing is pending.
+    internal ImmutableDictionary<string, Uri> GetModuleUris()
     {
         lock (_gate)
         {
@@ -1985,7 +1987,15 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 _uriIndexGeneration = _documentSetGeneration;
             }
 
-            if (_uriByModuleName.TryGetValue(moduleName, out var uri))
+            return _uriByModuleName;
+        }
+    }
+
+    public Uri? GetUri(string moduleName)
+    {
+        lock (_gate)
+        {
+            if (GetModuleUris().TryGetValue(moduleName, out var uri))
             {
                 return uri;
             }
@@ -3358,12 +3368,13 @@ internal sealed class LanguageServerWorkspace : IDisposable
                 return;
             }
 
-            _indexCancellation?.Cancel();
-            _indexCancellation?.Dispose();
+            // Cancellation can wake a reader waiting for the old round immediately.
+            // Publish the successor first so that reader cannot miss the replacement.
+            var previous = _indexCancellation;
             _indexCancellation = new CancellationTokenSource();
-            // Publish the task in the same critical section as its cancellation source.
-            // The delayed operation handles cancellation even before its first continuation.
             Volatile.Write(ref _latestIndexSettleTask, RunScheduledIndexAsync(delayMilliseconds, _indexCancellation.Token));
+            previous?.Cancel();
+            previous?.Dispose();
         }
 
         if (reason != "didChange")
