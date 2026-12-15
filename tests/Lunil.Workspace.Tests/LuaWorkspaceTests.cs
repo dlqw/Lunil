@@ -754,6 +754,27 @@ public sealed class LuaWorkspaceTests
     }
 
     [Fact]
+    public async Task CompactDiscoveryTracksNewImportsAndPreservesBindingDiagnostics()
+    {
+        using var workspace = new LuaWorkspace();
+        var library = Document("lib", "return { id = 7 }");
+        var invalid = await workspace.AnalyzeCompactAsync([library, Document("entry", "local =")]);
+        Assert.NotEmpty(invalid.Diagnostics);
+        var shadowed = Document("entry", "local require = function(s) return s end\nreturn require 'lib'");
+        var local = await workspace.AnalyzeCompactAsync([library, shadowed]);
+        Assert.Empty(local.Graph.Dependencies);
+        var imported = Document("entry", "return require 'lib'");
+        var referenced = await workspace.AnalyzeCompactAsync([library, imported]);
+        Assert.Equal("lib", Assert.Single(referenced.Graph.Dependencies).Target?.Name);
+        var cached = await workspace.AnalyzeCompactAsync([library, imported]);
+        Assert.Equal(2, cached.Metrics.CacheHitCount);
+        Assert.Equal("lib", Assert.Single(cached.Graph.Dependencies).Target?.Name);
+        var removed = await workspace.AnalyzeCompactAsync([library, Document("entry", "return 42")]);
+        Assert.Empty(removed.Graph.Dependencies);
+        Assert.Empty(removed.Diagnostics);
+    }
+
+    [Fact]
     public async Task CompactIndexSharesOnlyUnchangedOrderedContributionsAndKeepsFreshMetrics()
     {
         using var workspace = new LuaWorkspace();
